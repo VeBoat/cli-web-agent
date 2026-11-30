@@ -1,0 +1,144 @@
+import json
+import sys
+
+from openai import OpenAI
+
+import config
+from tools.web_search import search, format_results
+from tools.web_fetch import fetch
+
+client = OpenAI(base_url=config.LLM_BASE_URL, api_key=config.LLM_API_KEY)
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "多引擎联网搜索并融合结果，用于回答需要最新信息的问题。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词"},
+                    "top_k": {"type": "integer", "description": "返回条数，默认 8"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "抓取指定 URL 的网页正文，需要细读某条结果时使用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "完整 URL"},
+                    "max_chars": {"type": "integer", "description": "最多字符数，默认 8000"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+SYSTEM = (
+    "你是一个带联网能力的命令行助手。"
+    "需要最新信息时调用 web_search，需要阅读具体网页时调用 web_fetch。"
+    "基于工具返回的事实作答，并注明来源 URL。"
+)
+
+
+def run_tool(name, args):
+    if name == "web_search":
+        results = search(args.get("query", ""), top_k=args.get("top_k", 8))
+        return format_results(results, args.get("query", ""))
+    if name == "web_fetch":
+        return fetch(args.get("url", ""), max_chars=args.get("max_chars", 8000))
+    return f"未知工具: {name}"
+
+
+def msg_to_dict(msg):
+    d = {"role": msg.role, "content": msg.content}
+    if getattr(msg, "tool_calls", None):
+        d["tool_calls"] = [
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments,
+                },
+            }
+            for tc in msg.tool_calls
+        ]
+    return d
+
+
+def chat(user_text, history):
+    user_msg = {"role": "user", "content": user_text}
+    messages = [{"role": "system", "content": SYSTEM}] + history + [user_msg]
+    new_turns = [user_msg]
+
+    for _ in range(6):
+        resp = client.chat.completions.create(
+            model=config.LLM_MODEL,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+        )
+        msg = resp.choices[0].message
+        d = msg_to_dict(msg)
+        messages.append(d)
+        new_turns.append(d)
+
+        if not msg.tool_calls:
+            return (msg.content or ""), history + new_turns
+
+        for tc in msg.tool_calls:
+            args = json.loads(tc.function.arguments)
+            print(f"  [工具] {tc.function.name}({args})", file=sys.stderr)
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": run_tool(tc.function.name, args),
+            }
+            messages.append(tool_msg)
+            new_turns.append(tool_msg)
+
+    return "（达到最大工具轮次，请缩小问题后重试）", history + new_turns
+
+
+def main():
+    if not config.LLM_MODEL:
+        print("!! 请先在 .env 里填 LLM_MODEL（curl /v1/models 查看）")
+        sys.exit(1)
+
+    print("CLI Web Agent — /help 帮助，/clear 清空，/quit 退出")
+    history = []
+    while True:
+        try:
+            user = input("\n你> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n再见")
+            break
+        if not user:
+            continue
+        if user == "/quit":
+            break
+        if user == "/clear":
+            history = []
+            print("  已清空对话历史")
+            continue
+        if user == "/help":
+            print("  /help 帮助  /clear 清空历史  /quit 退出")
+            continue
+        try:
+            answer, history = chat(user, history)
+            print(f"\n助手> {answer}")
+        except Exception as e:
+            print(f"  [错误] {type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    main()
