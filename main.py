@@ -1,5 +1,6 @@
 import json
 import sys
+import difflib
 
 from openai import OpenAI
 
@@ -43,16 +44,26 @@ TOOLS = [
 ]
 
 SYSTEM = (
-    "你是一个带联网能力的命令行助手。"
-    "需要最新信息时调用 web_search，需要阅读具体网页时调用 web_fetch。"
-    "基于工具返回的事实作答，并注明来源 URL。"
+    "你是一个带联网能力的命令行助手。规则：\n"
+    "1. 每次回答中 web_search 最多调用 2 次，web_fetch 最多调用 2 次。\n"
+    "2. 网络流行语、常识、定义类问题，优先用已有知识回答，不必搜索。\n"
+    "3. 搜索后无论结果是否满意，都必须基于现有信息给出最终答案，不要反复换关键词重试。\n"
+    "4. 回答简洁，注明来源 URL。"
 )
 
 
-def run_tool(name, args):
+def run_tool(name, args, seen=None):
+    if seen is None:
+        seen = set()
     if name == "web_search":
-        results = search(args.get("query", ""), top_k=args.get("top_k", 8))
-        return format_results(results, args.get("query", ""))
+        query = args.get("query", "")
+        key = "".join(query.lower().split())
+        for prev in seen:
+            if difflib.SequenceMatcher(None, key, prev).ratio() > 0.7:
+                return f"与之前搜索的「{prev}」高度相似，结果见上文，请勿重复搜索。"
+        seen.add(key)
+        results = search(query, top_k=min(args.get("top_k", 8), 5))
+        return format_results(results, query)
     if name == "web_fetch":
         return fetch(args.get("url", ""), max_chars=args.get("max_chars", 8000))
     return f"未知工具: {name}"
@@ -79,8 +90,16 @@ def chat(user_text, history):
     user_msg = {"role": "user", "content": user_text}
     messages = [{"role": "system", "content": SYSTEM}] + history + [user_msg]
     new_turns = [user_msg]
+    seen_queries = set()
+    tool_count = 0
+    MAX_TOOLS = 8
 
-    for _ in range(6):
+    for round_idx in range(8):
+        if round_idx == 6:
+            messages.append({
+                "role": "user",
+                "content": "请立即给出最终答案，不要再调用任何工具。",
+            })
         resp = client.chat.completions.create(
             model=config.LLM_MODEL,
             messages=messages,
@@ -98,20 +117,25 @@ def chat(user_text, history):
         for tc in msg.tool_calls:
             args = json.loads(tc.function.arguments)
             print(f"  [工具] {tc.function.name}({args})", file=sys.stderr)
+            if tool_count >= MAX_TOOLS:
+                result = "已达到工具调用上限，请直接基于已有信息回答。"
+            else:
+                tool_count += 1
+                result = run_tool(tc.function.name, args, seen_queries)
             tool_msg = {
                 "role": "tool",
                 "tool_call_id": tc.id,
-                "content": run_tool(tc.function.name, args),
+                "content": result,
             }
             messages.append(tool_msg)
             new_turns.append(tool_msg)
 
-    return "（达到最大工具轮次，请缩小问题后重试）", history + new_turns
+    return "（回答失败，请重试）", history + new_turns
 
 
 def main():
     if not config.LLM_MODEL:
-        print("!! 请先在 .env 里填 LLM_MODEL（curl /v1/models 查看）")
+        print("!! 请先在 .env 里填 LLM_MODEL")
         sys.exit(1)
 
     print("CLI Web Agent — /help 帮助，/clear 清空，/quit 退出")
@@ -140,5 +164,5 @@ def main():
             print(f"  [错误] {type(e).__name__}: {e}")
 
 
-if __name__ == "__main__":
+if __name__ == "__&#8203;main__":
     main()

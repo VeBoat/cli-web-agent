@@ -7,10 +7,8 @@ from .backends import (
     DuckDuckGoBackend, SearXNGBackend, JinaBackend,
     BraveBackend, TavilyBackend,
 )
-from .cn_backends import BingCNBackend, BaiduBackend   # 新增
+from .cn_backends import BingCNBackend, BaiduBackend
 
-
-# 后端权重：质量高的融合时加分
 WEIGHTS = {
     "bing_cn": 1.2,
     "baidu": 1.0,
@@ -29,23 +27,20 @@ def build_backends():
         BraveBackend(config.BRAVE_API_KEY),
         TavilyBackend(config.TAVILY_API_KEY),
     ]
-    # 有代理时设 ENABLE_OVERSEAS=1 可启用境外免费后端
     if os.getenv("ENABLE_OVERSEAS", "0") == "1":
         backends += [DuckDuckGoBackend(), SearXNGBackend(), JinaBackend()]
     return backends
 
 
-
 def normalize_url(url: str) -> str:
-    """URL 规范化，用于跨引擎去重。"""
     p = urlparse(url)
     host = (p.netloc or "").lower()
     if host.startswith("www."):
         host = host[4:]
     return urlunparse(("", host, p.path.rstrip("/"), "", "", ""))
 
+
 def fuse(collected, top_k=8):
-    """RRF (Reciprocal Rank Fusion) 融合：多引擎命中越多越靠前。"""
     buckets = {}
     for engine, results in collected:
         for r in results:
@@ -73,7 +68,7 @@ def fuse(collected, top_k=8):
     return fused[:top_k]
 
 
-def search(query, max_per_backend=5, top_k=8):
+def search(query, max_per_backend=3, top_k=8):
     backends = [b for b in build_backends() if b.enabled]
     collected = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(backends) or 1) as ex:
@@ -84,7 +79,7 @@ def search(query, max_per_backend=5, top_k=8):
             try:
                 collected.append((name, fut.result()))
             except Exception:
-                collected.append((name, []))  # 失败感知：跳过该后端
+                collected.append((name, []))
     return fuse(collected, top_k)
 
 
