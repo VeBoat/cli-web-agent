@@ -1,0 +1,72 @@
+# 装配清单：顺序 = 挂载顺序，后面的插件能用前面提供的服务。
+# python main.py --dump-config 打印这份清单；--profile 换另一套。
+name: cli
+
+plugins:
+  # 1) 模型适配器：提供 llm / model
+  - entry: plugins.llm_openai:LlmPlugin
+    config:
+      model: ""          # 留空读 .env 的 LLM_MODEL（agent2api 反代填反代里的模型名）
+      timeout: 120
+
+  # 2) 提示词片段 + 运行时事实
+  - entry: plugins.persona:PersonaPlugin
+    config: {}
+
+  # 3) 搜索引擎：增删引擎、调权重都在这几行
+  - entry: plugins.backends:SearchBackendsPlugin
+    config:
+      providers:
+        - bing_cn
+        - baidu
+        - sogou
+        - bilibili
+        - toutiao
+        - douyin              # 抖音：site: 拿不到就退回「抖音 关键词」
+        - zhihu
+        - github              # 官方 API，不用 key
+        # - xiaohongshu       # 小红书也屏蔽索引，效果一般，想开再放开
+        # - weibo
+        # - bing_intl         # 国内 IP 会被本地化，有代理再开
+        - name: brave
+          weight: 1.2
+        - name: tavily
+          weight: 1.3
+
+
+  # 4) 面向模型的工具（consumer）
+  - entry: plugins.tools_web:WebSearchPlugin
+    config:
+      top_k: 5
+      per_backend: 4
+  - entry: plugins.tools_web:WebFetchPlugin
+    config:
+      max_chars: 6000
+      timeout: 20
+
+  # 5) 策略：额度、去重、上下文压缩
+  - entry: plugins.governance:GuardPlugin
+    config:
+      max_search: 8
+      max_fetch: 8
+      dedupe: 0.82
+
+  - entry: plugins.governance:CompactionPlugin
+    config:
+      max_chars: 32000
+      keep_recent_events: 10
+  - entry: plugins.evidence:EvidencePlugin
+    config:
+      enabled: true
+
+  # 6) 渲染
+  - entry: plugins.tui:TuiPlugin
+    config:
+      stream: true
+      show_stats: true
+
+  # 7) agent loop 自己也是插件，放最后（它依赖上面所有服务）
+  - entry: core.loop:AgentLoop
+    config:
+      max_steps: 8
+      temperature: 0.3
