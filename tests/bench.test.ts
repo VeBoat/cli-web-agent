@@ -12,6 +12,8 @@ import {
   tableAnswerNeedsRetry,
   tableAnswerStats,
   tableColumnQueries,
+  tableEmptyColumnNames,
+  tableSparseColumnNames,
 } from '../src/bench/helpers.js';
 import { BenchTrace, validateTraceRow } from '../src/bench/trace.js';
 
@@ -118,5 +120,20 @@ describe('表格题支持', () => {
     expect(tableAnswerNeedsRetry(partial)).toBe(true);
     const full = '| 年份 | 总产量 | 总导演 | 冠名商 |\n|---|---|---|---|\n| 2010 | 120 | 张三 | 某品牌 |\n| 2011 | 135 | 李四 | 某品牌 |';
     expect(tableAnswerNeedsRetry(full)).toBe(false);
+  });
+});
+
+describe('表格空列识别', () => {
+  it('列出整列为空的列名，跳过占位符', () => {
+    const table = '| 年份 | 收视率 | 导演 | 冠名商 |\n|---|---|---|---|\n| 2001 | - | 王冼平 | - |\n| 2002 | - | 陈雨露 | - |';
+    expect(tableEmptyColumnNames(table)).toEqual(['收视率', '冠名商']);
+  });
+  it('表头不完整或只有表头时返回空数组', () => {
+    expect(tableEmptyColumnNames('| 年份 | 收视率 |\n|---|---|')).toEqual([]);
+    expect(tableEmptyColumnNames('')).toEqual([]);
+  });
+  it('稀疏列：填充率低于阈值时列出列名', () => {
+    const table = '| 年份 | 收视率 | 导演 | 冠名商 |\n|---|---|---|---|\n| 2001 | - | 王冼平 | 甲 |\n| 2002 | - | 陈雨露 | 乙 |\n| 2003 | - | 金越 | - |\n| 2004 | - | 袁德旺 | - |';
+    expect(tableSparseColumnNames(table)).toEqual(['收视率']);
   });
 });

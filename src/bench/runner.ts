@@ -54,6 +54,7 @@ import {
   siteQueries,
   stripMarkdownImages,
   tableAnswerNeedsRetry,
+  tableSparseColumnNames,
   tableAnswerStats,
   tableColumnQueries,
   type EvidenceDoc,
@@ -89,9 +90,10 @@ const ANSWER_SYSTEM = `你是严谨的检索问答助手。请根据【检索材
 3. 数字、日期、编号、专有名词、大小写和符号必须与材料原文一致；照抄数字，不取约数，不加「约/左右」，年份等要素按题面写法保留完整形式。
 4. 材料中的表格、指标、公告或 PDF 内容优先采信官方/一手来源；取表格指标时核对对应行与表头单位，不要用摘要里的相近指标替代。多个来源矛盾时，选择与问题最吻合且来源最权威的。
 5. 图片/OCR 文本是题面的原始线索：若其中直接包含所问字段，以图片为准；否则从检索材料中取最新、最权威的信息。
-6. 若材料未直接写出答案，结合材料中的证据做合理推断并给出最可能的直接答案；不要输出「未查到」「无法确定」「未披露」之类回避语，也不要输出「（未核实）」。
+6. 若材料未直接写出答案，结合材料中的证据做合理推断并给出最可能的直接答案；若检索到的材料与问题明显无关（例如只匹配到个别词、页面主题完全不是问题所问），不要硬从材料里挑人名或词条作答，改为依据可靠常识给出最可能的答案。不要输出「未查到」「无法确定」「未披露」之类回避语，也不要输出「（未核实）」。
 7. 仅当题面要求或允许附来源时，在答案下一行单独写「来源：<材料中出现过的真实 URL>」，优先官方/具体深层页面；不得编造 URL。
-8. 表格题：必须按题面指定的列名和顺序输出一整张 Markdown 表格（表头 + 分隔行 + 数据行），不要拆成多张表、不要加解释；从材料中能查到的数据逐行填入，只有确实无来源的单元格才写 "-"；禁止只有表头、禁止整列留 "-"。`;
+8. 表格题：必须按题面指定的列名和顺序输出一整张 Markdown 表格（表头 + 分隔行 + 数据行），不要拆成多张表、不要加解释；从材料中能查到的数据逐行填入，只有确实无来源的单元格才写 "-"；禁止只有表头、禁止整列留 "-"。
+9. 答案语言与题面一致：题面为英文时用英文作答（专有名词保留原文写法），中文题用中文作答。`;
 
 const REFINE_SYSTEM = `你是审校编辑。请对照【检索材料】核对【草稿答案】，只输出修订后的最终答案。
 检查要点：
@@ -99,6 +101,7 @@ const REFINE_SYSTEM = `你是审校编辑。请对照【检索材料】核对【
 - 数字、日期、编号、名称、单位、币种、大小写是否与材料原文一致；表格指标是否取对应行并按表头单位换算；是否误用了相近指标；
 - 是否优先采用了官方/一手来源（官方公告、PDF、官网）而非二手转述；多来源矛盾时是否选择了最权威、最匹配的；
 - 图片/OCR 直接给出的字段是否以图片为准；
+- 答案语言是否与题面一致（英文题用英文，专有名词保留原文）；若材料与问题明显无关，草稿是否被无关材料带偏，必要时按可靠常识改正；
 - 删除「答案：」等前缀、解释和无关内容；仅在题面要求时保留一行真实来源 URL；
 - 若是表格题：保留完整 Markdown 表格（表头 + 分隔行 + 全部数据行），不得删行、不得改成文字说明，也不得把已填的数据改回 "-"；
 - 不要输出「无需修改」「无需改动」之类的话或解释，直接输出最终答案。`;
@@ -833,30 +836,42 @@ async function runSearchPhase(
 
   const longPhase = clock.totalSec >= 110;
   const baseDeadlineMs = longPhase
-    ? Math.min(24_000, Math.max(6000, Math.floor(clock.leftMs * 0.18)))
+    ? Math.min(22_000, Math.max(5000, Math.floor(clock.leftMs * 0.16)))
     : Math.min(12_000, Math.max(3500, Math.floor(clock.leftMs * 0.22)));
-  const deadlineMs = maxPhaseMs
-    ? Math.min(baseDeadlineMs, Math.max(2500, maxPhaseMs, Math.min(9000, clock.leftMs - 2000)))
-    : baseDeadlineMs;
-  const perProviderTimeoutMs = Math.max(2200, deadlineMs - 800);
+  // 整轮检索的阶段预算：多条查询串行时不能把时间全耗在超时上（引擎挂起时单条可达 20s+）
+  const defaultPhaseCap = longPhase
+    ? Math.min(50_000, Math.max(8000, Math.floor(clock.leftMs * 0.42)))
+    : Math.min(16_000, Math.max(5000, Math.floor(clock.leftMs * 0.35)));
+  const phaseCapMs = Math.max(3000, Math.min(maxPhaseMs ?? defaultPhaseCap, defaultPhaseCap));
+  const phaseDeadline = Date.now() + phaseCapMs;
+  const perProviderTimeoutMs = Math.max(2200, baseDeadlineMs - 800);
   const search = new SearchService({
     env,
     providers: providerList,
-    deadlineMs,
+    deadlineMs: baseDeadlineMs,
     perProviderTimeoutMs,
     maxPerDomain: 3,
   });
 
   const settled: Array<SearchOutcome | null> = new Array(queries.length).fill(null);
   const queryQueue = queries.map((query, index) => ({ query, index }));
+  let deadStreak = 0;
   // 限制同时进行的查询数：每条查询会扇出到 2 个搜索引擎，全部并发会瞬间打开十几条到临时代理的隧道，
   // 平台代理在突发连接下会出现 TLS 握手超时/失败，导致整题被判「无法验证 HTTPS 连接」。
   const queryWorkers = Array.from({ length: Math.min(2, queryQueue.length) }, async () => {
     while (queryQueue.length > 0) {
+      // 连续失败已判定引擎普遍不可用，剩余查询不再浪费时间
+      if (deadStreak >= 2) break;
+      const remainingPhaseMs = phaseDeadline - Date.now();
+      if (remainingPhaseMs < 2600) {
+        log(`[bench] 检索阶段预算用尽（上限 ${(phaseCapMs / 1000).toFixed(0)}s），跳过剩余 ${queryQueue.length} 条查询`);
+        break;
+      }
       const item = queryQueue.shift();
       if (!item) break;
       const { query, index } = item;
       const controller = new AbortController();
+      const deadlineMs = Math.max(2500, Math.min(baseDeadlineMs, remainingPhaseMs - 500));
       const outerMs = deadlineMs + 900;
       const run = (async (): Promise<SearchOutcome | null> => {
         try {
@@ -883,6 +898,18 @@ async function runSearchPhase(
       });
       if (!result) log(`[bench] 查询[${index + 1}] ${query} → 超时/无结果`);
       settled[index] = result;
+      // 连续两条查询零命中且所有引擎都是报错（限流/验证/超时）→ 引擎普遍不可用，提前收手把时间留给作答
+      const statValues = result ? Object.values(result.stats) : [];
+      const anyOk = statValues.some((stat) => !stat.skipped && !stat.error && stat.n > 0);
+      if (!result || result.hits.length === 0) {
+        if (!anyOk) deadStreak += 1;
+        if (deadStreak >= 2) {
+          log(`[bench] 连续 ${deadStreak} 条查询零命中且引擎报错，提前结束本轮检索（跳过剩余 ${queryQueue.length} 条）`);
+          break;
+        }
+      } else {
+        deadStreak = 0;
+      }
     }
   });
   await Promise.all(queryWorkers);
@@ -904,11 +931,13 @@ async function runFetchPhase(
   env: Env,
   clock: Clock,
   log: (line: string) => void,
+  maxPhaseMs?: number,
 ): Promise<FetchOutcome[]> {
   const longPhase = clock.totalSec >= 110;
-  const fetchBudgetMs = longPhase
-    ? Math.min(48_000, Math.max(4000, Math.floor(clock.leftMs * 0.26)))
+  const baseFetchMs = longPhase
+    ? Math.min(44_000, Math.max(4000, Math.floor(clock.leftMs * 0.26)))
     : Math.min(16_000, Math.max(2500, Math.floor(clock.leftMs * 0.28)));
+  const fetchBudgetMs = maxPhaseMs ? Math.max(2500, Math.min(baseFetchMs, maxPhaseMs)) : baseFetchMs;
   const fetcher = new Fetcher({
     timeoutMs: Math.max(2200, Math.min(longPhase ? 12_000 : 7000, fetchBudgetMs - 300)),
     maxBytes: 10 * 1024 * 1024,
@@ -1144,6 +1173,11 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
   totalSec = Math.min(totalSec, 166);
   const clock = new Clock(startedAt, totalSec);
   const longRun = totalSec >= 110;
+  // 生成保底预算：检索/抓取/补检阶段不得挤占作答时间。推理模型单次生成常需 20~40s，
+  // 一旦留给模型的时间只剩几秒，只能拿到空正文，最终被兜底句覆盖。
+  const generationReserveMs = longRun
+    ? Math.min(58_000, Math.max(48_000, Math.floor(totalSec * 1000 * 0.33)))
+    : Math.max(13_000, Math.min(18_000, Math.floor(totalSec * 1000 * 0.36)));
 
   const trace = new BenchTrace(secrets);
   let done = false;
@@ -1427,7 +1461,9 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
 
     // 3) 多引擎并行搜索
     benchDebug(`phase: search start queries=${queries.length} elapsed=${clock.usedSec().toFixed(1)}s`);
-    const outcomes = await runSearchPhase(queries, env, clock, log);
+    const firstRetrievalAvailMs = Math.max(0, clock.leftMs - generationReserveMs);
+    const firstSearchCap = Math.max(4000, Math.min(longRun ? 46_000 : 14_000, Math.floor(firstRetrievalAvailMs * 0.62)));
+    const outcomes = await runSearchPhase(queries, env, clock, log, firstSearchCap);
     benchDebug(`phase: search done elapsed=${clock.usedSec().toFixed(1)}s`);
     const totalHits = outcomes.reduce((sum, outcome) => sum + outcome.hits.length, 0);
     const dedupe = (rows: RankedHit[]): RankedHit[] => {
@@ -1472,11 +1508,12 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     };
     const fetchEnabled = env.get('BENCH_FETCH') !== '0';
     const triedUrls = new Set<string>();
-    if (ranked.length > 0 && fetchEnabled) {
+    if (ranked.length > 0 && fetchEnabled && clock.leftMs > generationReserveMs + 2500) {
       const candidates = pickDiverse(ranked, tableTask ? (longRun ? 16 : 10) : (longRun ? 12 : 8), 2);
       for (const hit of candidates) triedUrls.add(hit.url);
       benchDebug(`phase: fetch start candidates=${candidates.length} elapsed=${clock.usedSec().toFixed(1)}s`);
-      const fetched = await runFetchPhase(candidates, env, clock, log);
+      const fetchCap = Math.max(2500, Math.min(longRun ? 38_000 : 12_000, Math.floor(Math.max(0, clock.leftMs - generationReserveMs) * 0.75)));
+      const fetched = await runFetchPhase(candidates, env, clock, log, fetchCap);
       benchDebug(`phase: fetch done elapsed=${clock.usedSec().toFixed(1)}s`);
       addFetchedDocs(fetched, tableTask ? 18 : (longRun ? 14 : 10));
       addSnippetDocs(ranked, tableTask ? 20 : (longRun ? 16 : 12));
@@ -1492,14 +1529,15 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     const weakEvidence = ranked.length < 5 || docs.length < 4
       || docs.every((doc) => doc.source === 'snippet')
       || !evidenceSufficient(evidenceQuestion, docs, ranked);
-    // 长预算题目：首轮材料不足，或首轮结果没有明显命中（题面关键词覆盖少）时做二轮改写检索
-    const followThreshold = longRun ? 40 : 27;
-    if (!preflightLike && weakEvidence && clock.leftSec() > followThreshold) {
+    // 长预算题目：首轮材料不足，或首轮结果没有明显命中（题面关键词覆盖少）时做二轮改写检索；
+    // 二轮要「模型改写 + 再检索 + 抓取」，除生成保底外还必须留出这几步的时间
+    const followupNeedMs = generationReserveMs + (longRun ? 24_000 : 9000);
+    if (!preflightLike && weakEvidence && clock.leftMs > followupNeedMs) {
       const hints = ranked.slice(0, 10)
         .map((hit, index) => `${index + 1}. ${hit.title} | ${hit.snippet.slice(0, 160)} | ${hit.url}`)
         .join('\n');
       const followMs = longRun
-        ? Math.min(15_000, Math.max(5000, Math.floor(clock.leftMs * 0.12)))
+        ? Math.min(12_000, Math.max(4000, Math.floor(Math.max(0, clock.leftMs - generationReserveMs) * 0.25)))
         : Math.min(7000, Math.max(3500, Math.floor(clock.leftMs * 0.15)));
       const seenQueries = new Set(queries.map((item) => item.replace(/\s+/g, '').toLowerCase()));
       const ruleExtra = [...phraseQueries(evidenceQuestion), ...fallbackQueries(evidenceQuestion)]
@@ -1509,14 +1547,16 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       followQueries.push(...moreQueries);
       if (moreQueries.length > 0) {
         trace.add('assistant', `补充检索：${JSON.stringify(moreQueries)}`);
-        const more = await runSearchPhase(moreQueries, env, clock, log);
+        const followCap = Math.max(3000, Math.min(longRun ? 24_000 : 9000, Math.floor(Math.max(0, clock.leftMs - generationReserveMs) * 0.7)));
+        const more = await runSearchPhase(moreQueries, env, clock, log, followCap);
         const moreHits = more.reduce((sum, outcome) => sum + outcome.hits.length, 0);
         ranked = dedupe(rankHits([...outcomes, ...more], evidenceQuestion));
         const fresh = ranked.filter((hit) => !triedUrls.has(hit.url));
-        if (fresh.length > 0 && fetchEnabled && clock.leftSec() > (longRun ? 30 : 20)) {
+        if (fresh.length > 0 && fetchEnabled && clock.leftMs > generationReserveMs + (longRun ? 8000 : 3000)) {
           const moreCandidates = pickDiverse(fresh, tableTask ? (longRun ? 12 : 6) : (longRun ? 8 : 5), 2);
           for (const hit of moreCandidates) triedUrls.add(hit.url);
-          const fetchedMore = await runFetchPhase(moreCandidates, env, clock, log);
+          const moreFetchCap = Math.max(2500, Math.min(longRun ? 22_000 : 8000, clock.leftMs - generationReserveMs - 2000));
+          const fetchedMore = await runFetchPhase(moreCandidates, env, clock, log, moreFetchCap);
           addFetchedDocs(fetchedMore, tableTask ? 24 : (longRun ? 20 : 16));
         }
         addSnippetDocs(ranked, longRun ? 18 : 14);
@@ -1592,17 +1632,17 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       ? `\n\n（本题要求输出一整张 Markdown 表格：表头为 ${tableCols.length > 0 ? `| ${tableCols.join(' | ')} |` : '题面指定的列名'}；逐行填入能从材料中找到的数据，只有确实无来源的单元格才写 "-"；禁止只输出表头，禁止整列留 "-"。）`
       : '';
     const answerContext = tableTask ? `${context}${tableSpec}` : context;
-    // 给审校/硬时限留出余量：至少留 5s，密集预算下保证初稿能在看门狗前完成
-    const reserveMs = totalSec >= 100 ? 22_000 : Math.max(3000, Math.min(6000, Math.floor(totalSec * 120)));
-    const answerTimeoutMs = Math.min(longRun ? 70_000 : 45_000, Math.max(6000, clock.leftMs - reserveMs));
+    // 作答阶段优先保证能拿到正文：只给审校留一小段余量（审校是锦上添花，空草稿才是致命伤）
+    const refineReserveMs = longRun ? 10_000 : Math.max(3000, Math.min(6000, Math.floor(totalSec * 120)));
+    const answerTimeoutMs = Math.min(longRun ? 70_000 : 45_000, Math.max(6000, clock.leftMs - refineReserveMs));
     benchDebug(`phase: answer start timeoutMs=${answerTimeoutMs} elapsed=${clock.usedSec().toFixed(1)}s`);
     let draft = await answerWithLlm(llm, modelQuestion, answerContext || '（本轮检索没有获得可用材料，请基于你确定的知识给出最可能的直接答案）', answerTimeoutMs);
-    if (!draft && clock.leftMs > 16000) {
+    if (!draft && clock.leftMs > 6000) {
       // 推理模型在长材料/长输出题上可能耗尽响应预算或触发网关超时，返回空正文；
       // 用更短的材料 + 尽量简洁的指令重试，并给足时间（过短会在生成中途被掐断）。
       log('[bench] 初稿为空，缩短材料重试');
       const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries });
-      const retryTimeout = Math.min(longRun ? 45_000 : 24_000, Math.max(6000, clock.leftMs - 8000));
+      const retryTimeout = Math.min(longRun ? 45_000 : 24_000, Math.max(4000, clock.leftMs - 2500));
       draft = await answerWithLlm(
         llm,
         modelQuestion,
@@ -1610,21 +1650,75 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
         retryTimeout,
       );
     }
-    if (!draft && clock.leftMs > 13000) {
+    if (!draft && clock.leftMs > 4000) {
       log('[bench] 二次重试仍为空，改用极简模式');
       draft = await answerWithLlm(
         llm,
         modelQuestion,
         '（检索材料暂缺，请基于你已有的知识直接给出最可能的最终答案，尽量简短。）',
-        Math.min(12_000, Math.max(4000, clock.leftMs - 8000)),
+        Math.min(12_000, Math.max(3500, clock.leftMs - 1500)),
       );
     }
     if (draft) {
       draft = normalizeFinalAnswer(draft, { question: textual, allowedUrls }) || draft;
       draft = completeTitlesFromContext(draft, context);
     }
+    // 表格题缺口补检：初稿有整列为空或填充率过低的列时，用剩余时间针对这些列再检索/抓取一轮，再让模型补表，
+    // 而不是拿同一批材料反复重写（整列空/大面积占位通常说明首轮压根没抓到承载该列数据的页面）。
+    let tableGapTried = false;
+    if (tableTask && draft && clock.leftMs > 42_000) {
+      const missingCols = tableSparseColumnNames(draft);
+      if (missingCols.length > 0) {
+        tableGapTried = true;
+        const before = tableAnswerStats(draft);
+        const topicTokens = queryKeywords(evidenceQuestion)
+          .filter((t) => t.length >= 2 && !/^\d{4}年?$/.test(t))
+          .slice(0, 3);
+        const topic = topicTokens.join(' ');
+        const gapQueries = mergeQueries([
+          missingCols.map((col) => `${topic} ${col}`.trim()),
+          missingCols.map((col) => `${topic} ${col} 历年 数据 统计`.trim()),
+          missingCols.map((col) => `${topic} ${col} list statistics`.trim()),
+        ], 5);
+        log(`[bench] 表格缺口补检：低填充列 ${missingCols.join('、')} → 补检查询 ${JSON.stringify(gapQueries)}`);
+        trace.add('assistant', `表格缺口补检：${JSON.stringify(gapQueries)}`);
+        const gapCap = Math.max(6000, Math.min(18_000, Math.floor((clock.leftMs - 32_000) * 0.5)));
+        const gapOutcomes = await runSearchPhase(gapQueries, env, clock, log, gapCap);
+        const gapHits = dedupe(rankHits(gapOutcomes, evidenceQuestion)).filter((hit) => !triedUrls.has(hit.url));
+        const gapCandidates = pickDiverse(gapHits, 8, 2);
+        let gapFetched = 0;
+        if (gapCandidates.length > 0 && clock.leftMs > 34_000) {
+          for (const hit of gapCandidates) triedUrls.add(hit.url);
+          const gapFetchCap = Math.max(2500, Math.min(14_000, clock.leftMs - 32_000));
+          const fetchedGap = await runFetchPhase(gapCandidates, env, clock, log, gapFetchCap);
+          gapFetched = addFetchedDocs(fetchedGap, docs.length + 10);
+        }
+        addSnippetDocs(gapHits, docs.length + 12);
+        ranked = dedupe([...ranked, ...gapHits]);
+        debugInfo.gapDocs = { missingCols, queries: gapQueries, hits: gapHits.length, fetched: gapFetched };
+        log(`[bench] 表格缺口补检：入库材料 ${docs.length} 条（其中抓取 ${gapFetched} 条，已用 ${clock.usedSec().toFixed(1)}s）`);
+        if (clock.leftMs > 26_000) {
+          const gapAllowedUrls = [...allowedUrls, ...gapHits.map((hit) => hit.url)];
+          const fillCtx = buildContext(docs, modelQuestion, {
+            totalChars: longRun ? 36_000 : 24_000,
+            perDocChars: 7000,
+            extraQueries: allQueries,
+          });
+          const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}\n\n（表格中这些列目前大部分为空：${missingCols.join('、')}。请根据上述材料尽量补齐这些列；材料里确实没有来源的单元格才保留 "-"。）`;
+          const fillTimeout = Math.min(longRun ? 50_000 : 26_000, Math.max(6000, clock.leftMs - 12_000));
+          const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout);
+          if (filled) {
+            const normalizedFill = normalizeFinalAnswer(filled, { question: textual, allowedUrls: gapAllowedUrls }) || filled;
+            const withTitles = completeTitlesFromContext(normalizedFill, fillCtx || context);
+            const next = tableAnswerStats(withTitles);
+            log(`[bench] 表格缺口补检补表结果 rows=${next.rows} filled=${next.filled}/${next.cells} emptyCols=${next.emptyColumns}`);
+            if (next.filled > before.filled || next.rows > before.rows) draft = withTitles;
+          }
+        }
+      }
+    }
     // 表格题兜底补表：初稿只有表头、整表全占位或某列全空时，用更明确的补表提示再生成一次，取更完整的一版
-    if (tableTask && clock.leftSec() > 24) {
+    if (tableTask && !tableGapTried && clock.leftSec() > 24) {
       const before = tableAnswerStats(draft);
       if (!draft || tableAnswerNeedsRetry(draft)) {
         log(`[bench] 表格不完整（rows=${before.rows} filled=${before.filled}/${before.cells} emptyCols=${before.emptyColumns}），补表重试`);
@@ -1663,10 +1757,23 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
           normalizeFinalAnswer(better, { question: textual, allowedUrls }) || better,
           refineCtx || context,
         );
-        trace.add('user', `审校：草稿 ${draft.length} 字 → 终稿 ${normalized.length} 字`);
-        log(`[bench] 审校完成 ${draft.length} → ${normalized.length} 字（已用 ${clock.usedSec().toFixed(1)}s）`);
-        draft = normalized;
-        bestAnswer = draft;
+        // 表格题审校护栏：审校模型偶尔把一整张已填好的表格压成几行或把数据改回占位符，
+        // 行数或有效单元格变少时拒绝采纳，保留原草稿。
+        let accept = true;
+        if (tableTask) {
+          const before = tableAnswerStats(draft);
+          const after = tableAnswerStats(normalized);
+          if (after.rows < before.rows || after.filled < before.filled) {
+            accept = false;
+            log(`[bench] 审校后表格变差（行 ${before.rows}→${after.rows}，有效单元格 ${before.filled}→${after.filled}），保留原草稿`);
+          }
+        }
+        if (accept) {
+          trace.add('user', `审校：草稿 ${draft.length} 字 → 终稿 ${normalized.length} 字`);
+          log(`[bench] 审校完成 ${draft.length} → ${normalized.length} 字（已用 ${clock.usedSec().toFixed(1)}s）`);
+          draft = normalized;
+          bestAnswer = draft;
+        }
       }
     }
     return draft;

@@ -305,6 +305,64 @@ export function tableAnswerStats(answer: string): TableAnswerStats {
   return { rows: data.length, cells, filled, emptyColumns };
 }
 
+/** 表格答案中整列没有任何有效值的列名（用于针对空列做补充检索）。 */
+export function tableEmptyColumnNames(answer: string): string[] {
+  const lines = String(answer ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^\|.*\|$/.test(line));
+  if (lines.length < 3) return [];
+  const isSep = (line: string): boolean => /^\|(?:\s*:?-{2,}:?\s*\|)+$/.test(line.replace(/\s+/g, ''));
+  const rowsArr: string[][] = [];
+  for (const line of lines) {
+    if (isSep(line)) continue;
+    rowsArr.push(line.slice(1, -1).split('|').map((cell) => cell.trim()));
+  }
+  if (rowsArr.length < 3) return [];
+  const header = rowsArr[0];
+  const data = rowsArr.slice(1);
+  const cols = Math.max(header.length, ...data.map((row) => row.length));
+  const out: string[] = [];
+  for (let c = 0; c < cols; c++) {
+    let filled = 0;
+    for (const row of data) {
+      const value = (row[c] ?? '').trim();
+      if (value && !TABLE_PLACEHOLDER.test(value)) filled += 1;
+    }
+    if (filled === 0) out.push((header[c] ?? `第${c + 1}列`).replace(/[（(].*?[）)]/g, '').trim());
+  }
+  return out.filter(Boolean);
+}
+
+/** 表格答案中填充率低于 ratio 的列名（默认低于 1/3 视为稀疏列），用于针对稀疏列做补充检索。 */
+export function tableSparseColumnNames(answer: string, ratio = 0.34): string[] {
+  const lines = String(answer ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^\|.*\|$/.test(line));
+  if (lines.length < 3) return [];
+  const isSep = (line: string): boolean => /^\|(?:\s*:?-{2,}:?\s*\|)+$/.test(line.replace(/\s+/g, ''));
+  const rowsArr: string[][] = [];
+  for (const line of lines) {
+    if (isSep(line)) continue;
+    rowsArr.push(line.slice(1, -1).split('|').map((cell) => cell.trim()));
+  }
+  if (rowsArr.length < 3) return [];
+  const header = rowsArr[0];
+  const data = rowsArr.slice(1);
+  const cols = Math.max(header.length, ...data.map((row) => row.length));
+  const out: string[] = [];
+  for (let c = 0; c < cols; c++) {
+    let filled = 0;
+    for (const row of data) {
+      const value = (row[c] ?? '').trim();
+      if (value && !TABLE_PLACEHOLDER.test(value)) filled += 1;
+    }
+    if (filled / data.length < ratio) out.push((header[c] ?? `第${c + 1}列`).replace(/[（(].*?[）)]/g, '').trim());
+  }
+  return out.filter(Boolean);
+}
+
 /** 表格答案是否明显不完整（只有表头、整表全占位、或某列全空），需要补表重试。 */
 export function tableAnswerNeedsRetry(answer: string): boolean {
   const stats = tableAnswerStats(answer);
