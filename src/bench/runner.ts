@@ -977,7 +977,7 @@ async function answerWithLlm(
     const text = await completeOnce(llm, [
       { role: 'system', content: ANSWER_SYSTEM },
       { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n请给出最终答案。` },
-    ], { timeoutMs, temperature: 0.1, maxTokens: 16_000 });
+    ], { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
     return cleanAnswerText(text);
   } catch {
     return '';
@@ -995,7 +995,7 @@ async function refineWithLlm(
     const text = await completeOnce(llm, [
       { role: 'system', content: REFINE_SYSTEM },
       { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n【草稿答案】\n${draft}\n\n请只输出审校后的最终答案。` },
-    ], { timeoutMs, temperature: 0, maxTokens: 12_000 });
+    ], { timeoutMs, temperature: 0, maxTokens: 14_000 });
     return cleanAnswerText(text);
   } catch {
     return '';
@@ -1561,10 +1561,27 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     const answerTimeoutMs = Math.min(longRun ? 70_000 : 45_000, Math.max(6000, clock.leftMs - reserveMs));
     benchDebug(`phase: answer start timeoutMs=${answerTimeoutMs} elapsed=${clock.usedSec().toFixed(1)}s`);
     let draft = await answerWithLlm(llm, modelQuestion, context || '（本轮检索没有获得可用材料，请基于你确定的知识给出最可能的直接答案）', answerTimeoutMs);
-    if (!draft && clock.leftMs > 6000) {
+    if (!draft && clock.leftMs > 8000) {
+      // 推理模型在长材料/长输出题上可能耗尽响应预算或触发网关超时，返回空正文；
+      // 用更短的材料 + 尽量简洁的指令重试，并给足时间（过短会在生成中途被掐断）。
       log('[bench] 初稿为空，缩短材料重试');
-      const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 4), modelQuestion, { totalChars: 14_000, perDocChars: 4000, extraQueries: allQueries });
-      draft = await answerWithLlm(llm, modelQuestion, shortCtx || '（无材料，请基于常识给出最可能的直接答案）', Math.min(longRun ? 28_000 : 16_000, clock.leftMs - 2500));
+      const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries });
+      const retryTimeout = Math.min(longRun ? 52_000 : 24_000, Math.max(6000, clock.leftMs - 4000));
+      draft = await answerWithLlm(
+        llm,
+        modelQuestion,
+        `${shortCtx || '（无材料，请基于常识给出最可能的直接答案）'}\n\n（请直接给出最终答案，尽量简洁；表格/列表只保留必要列，不要解释推理过程。）`,
+        retryTimeout,
+      );
+    }
+    if (!draft && clock.leftMs > 5000) {
+      log('[bench] 二次重试仍为空，改用极简模式');
+      draft = await answerWithLlm(
+        llm,
+        modelQuestion,
+        '（检索材料暂缺，请基于你已有的知识直接给出最可能的最终答案，尽量简短。）',
+        Math.min(14_000, Math.max(4000, clock.leftMs - 1500)),
+      );
     }
     const allowedUrls = [...docs.map((doc) => doc.url), ...ranked.map((hit) => hit.url)];
     if (draft) {
