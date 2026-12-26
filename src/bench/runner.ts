@@ -385,6 +385,9 @@ async function probeGateway(
   return { baseUrl: base, models: [] };
 }
 
+let llmInFlight = 0;
+let lastLlmAbortAt = 0;
+
 async function completeOnce(
   llm: LLMAdapter,
   messages: ChatMessage[],
@@ -401,6 +404,7 @@ async function completeOnce(
   }, ms);
   timer.unref?.();
   const startedAt = Date.now();
+  llmInFlight += 1;
   try {
     benchDebug(`llm.complete start timeoutMs=${ms} model=${llm.model ?? '?'}`);
     const { text } = await llm.complete(messages, {
@@ -411,52 +415,11 @@ async function completeOnce(
     benchDebug(`llm.complete ok elapsed=${Date.now() - startedAt}ms chars=${String(text ?? '').length}`);
     return String(text ?? '').trim();
   } catch (error) {
+    lastLlmAbortAt = Date.now();
     benchDebug(`llm.complete failed elapsed=${Date.now() - startedAt}ms: ${errText(error)}`);
     throw error;
   } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * 流式取回一次模型输出：部分网关对非流式请求有约 50s 的硬超时，长表格/长答案会被截成空正文；
- * 流式请求能持续接收增量，且即使超时也能保留已经生成的部分文本。
- */
-async function streamOnce(
-  llm: LLMAdapter,
-  messages: ChatMessage[],
-  opts: { timeoutMs: number; temperature?: number; maxTokens?: number },
-): Promise<string> {
-  const ms = Math.max(1000, Math.floor(opts.timeoutMs));
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    try {
-      controller.abort(new Error('TimeoutError'));
-    } catch {
-      // ignore
-    }
-  }, ms);
-  timer.unref?.();
-  const startedAt = Date.now();
-  let text = '';
-  try {
-    benchDebug(`llm.stream start timeoutMs=${ms} model=${llm.model ?? '?'}`);
-    for await (const chunk of llm.stream({
-      model: llm.model,
-      messages,
-      temperature: opts.temperature,
-      maxTokens: opts.maxTokens,
-      signal: controller.signal,
-    })) {
-      if (chunk.type === 'text') text += chunk.text;
-    }
-    benchDebug(`llm.stream ok elapsed=${Date.now() - startedAt}ms chars=${text.length}`);
-    return text.trim();
-  } catch (error) {
-    benchDebug(`llm.stream failed elapsed=${Date.now() - startedAt}ms chars=${text.length}: ${errText(error)}`);
-    if (text.trim()) return text.trim();
-    throw error;
-  } finally {
+    llmInFlight = Math.max(0, llmInFlight - 1);
     clearTimeout(timer);
   }
 }
@@ -1016,18 +979,11 @@ async function answerWithLlm(
   context: string,
   timeoutMs: number,
 ): Promise<string> {
-  const messages: ChatMessage[] = [
-    { role: 'system', content: ANSWER_SYSTEM },
-    { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n请给出最终答案。` },
-  ];
   try {
-    const streamed = await streamOnce(llm, messages, { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
-    if (streamed) return cleanAnswerText(streamed);
-  } catch {
-    // 流式不可用时回退到非流式
-  }
-  try {
-    const text = await completeOnce(llm, messages, { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
+    const text = await completeOnce(llm, [
+      { role: 'system', content: ANSWER_SYSTEM },
+      { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n请给出最终答案。` },
+    ], { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
     return cleanAnswerText(text);
   } catch {
     return '';
@@ -1041,18 +997,11 @@ async function refineWithLlm(
   draft: string,
   timeoutMs: number,
 ): Promise<string> {
-  const messages: ChatMessage[] = [
-    { role: 'system', content: REFINE_SYSTEM },
-    { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n【草稿答案】\n${draft}\n\n请只输出审校后的最终答案。` },
-  ];
   try {
-    const streamed = await streamOnce(llm, messages, { timeoutMs, temperature: 0, maxTokens: 14_000 });
-    if (streamed) return cleanAnswerText(streamed);
-  } catch {
-    // 流式不可用时回退到非流式
-  }
-  try {
-    const text = await completeOnce(llm, messages, { timeoutMs, temperature: 0, maxTokens: 14_000 });
+    const text = await completeOnce(llm, [
+      { role: 'system', content: REFINE_SYSTEM },
+      { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n【草稿答案】\n${draft}\n\n请只输出审校后的最终答案。` },
+    ], { timeoutMs, temperature: 0, maxTokens: 14_000 });
     return cleanAnswerText(text);
   } catch {
     return '';
@@ -1198,6 +1147,16 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
   const finalize = (answerText: string, note?: string): void => {
     if (done) return;
     done = true;
+    // 平台在 Agent 退出后回查网关侧 token 用量：若刚中止过请求或仍有请求在途，
+    // 用量可能尚未结算而被判「Token 用量异常/尚未结算」。退出前留出结算缓冲。
+    if (llmInFlight > 0 || (lastLlmAbortAt > 0 && Date.now() - lastLlmAbortAt < 4000)) {
+      const waitMs = llmInFlight > 0 ? 4000 : 4000 - (Date.now() - lastLlmAbortAt);
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, waitMs));
+      } catch {
+        // ignore
+      }
+    }
     benchDebug(`finalize start elapsed=${clock.usedSec().toFixed(1)}s answerLen=${String(answerText ?? '').length} traceRows=${trace.rows.length}`);
     if (watchdog) {
       clearTimeout(watchdog);
@@ -1618,12 +1577,12 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     const answerTimeoutMs = Math.min(longRun ? 70_000 : 45_000, Math.max(6000, clock.leftMs - reserveMs));
     benchDebug(`phase: answer start timeoutMs=${answerTimeoutMs} elapsed=${clock.usedSec().toFixed(1)}s`);
     let draft = await answerWithLlm(llm, modelQuestion, context || '（本轮检索没有获得可用材料，请基于你确定的知识给出最可能的直接答案）', answerTimeoutMs);
-    if (!draft && clock.leftMs > 8000) {
+    if (!draft && clock.leftMs > 16000) {
       // 推理模型在长材料/长输出题上可能耗尽响应预算或触发网关超时，返回空正文；
       // 用更短的材料 + 尽量简洁的指令重试，并给足时间（过短会在生成中途被掐断）。
       log('[bench] 初稿为空，缩短材料重试');
       const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries });
-      const retryTimeout = Math.min(longRun ? 52_000 : 24_000, Math.max(6000, clock.leftMs - 4000));
+      const retryTimeout = Math.min(longRun ? 45_000 : 24_000, Math.max(6000, clock.leftMs - 8000));
       draft = await answerWithLlm(
         llm,
         modelQuestion,
@@ -1631,13 +1590,13 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
         retryTimeout,
       );
     }
-    if (!draft && clock.leftMs > 5000) {
+    if (!draft && clock.leftMs > 13000) {
       log('[bench] 二次重试仍为空，改用极简模式');
       draft = await answerWithLlm(
         llm,
         modelQuestion,
         '（检索材料暂缺，请基于你已有的知识直接给出最可能的最终答案，尽量简短。）',
-        Math.min(14_000, Math.max(4000, clock.leftMs - 1500)),
+        Math.min(12_000, Math.max(4000, clock.leftMs - 8000)),
       );
     }
     const allowedUrls = [...docs.map((doc) => doc.url), ...ranked.map((hit) => hit.url)];
@@ -1651,8 +1610,8 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     debugInfo.contextChars = context.length;
 
     // 6) 剩余时间充足时审校一遍（预检安全模式下时间不足则跳过，保证先交出初稿）
-    if (draft && clock.leftSec() > (longRun ? 20 : 10)) {
-      const refineTimeoutMs = Math.min(longRun ? 45_000 : 30_000, Math.max(4000, clock.leftMs - 4000));
+    if (draft && clock.leftSec() > (longRun ? 17 : 12)) {
+      const refineTimeoutMs = Math.min(longRun ? 40_000 : 28_000, Math.max(4000, clock.leftMs - 8000));
       const refineCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, longRun ? 7 : 6), modelQuestion, {
         totalChars: longRun ? 28_000 : 22_000,
         perDocChars: longRun ? 5500 : 4500,
