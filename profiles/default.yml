@@ -1,0 +1,30 @@
+# 宿主 profile：决定这个进程里装载哪些「基础设施插件」。
+# 与 preset 正交：profile 管全局服务（LLM / 搜索 / 抓取 / 会话 / 循环），
+# preset 管每个会话所选的能力组合（工具、治理、人设）。
+name: default
+description: 默认宿主插件集：核心服务、DeepSeek LLM、多引擎搜索、网页抓取、preset 注册表、Agent 循环
+plugins:
+  - name: core-services
+  - name: llm-openai
+    config:
+      timeoutMs: 120000
+      maxRetries: 2
+  - name: search-service
+    config:
+      deadlineMs: 9000
+      perProviderTimeoutMs: 7000
+      cacheTtlMs: 300000
+      cacheSize: 40
+      maxPerDomain: 3
+  - name: web-fetcher
+    config:
+      timeoutMs: 12000
+      jinaFallback: true
+  - name: preset-registry
+    config:
+      dir: presets
+      default: standard
+  - name: agent-loop
+    config:
+      maxSteps: 12
+      temperature: 0.3

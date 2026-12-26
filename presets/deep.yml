@@ -1,0 +1,24 @@
+id: deep
+name: 深度调研
+description: 更宽的检索与抓取额度、更多步数、更宽松的压缩阈值，适合多要点对比与长报告
+order: 5
+plugins:
+  - persona
+  - planner
+  - tool-web-search
+  - name: tool-web-fetch
+    config:
+      maxChars: 9000
+  - tool-calculator
+  - name: guard
+    config:
+      maxSearch: 14
+      maxFetch: 12
+      maxSteps: 16
+      dedupe: 0.86
+  - name: compaction
+    config:
+      maxChars: 64000
+      keepRecentEvents: 12
+      keepToolOutputs: 4
+  - evidence

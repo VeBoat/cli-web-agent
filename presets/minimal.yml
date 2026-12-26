@@ -1,0 +1,12 @@
+id: minimal
+name: 轻量检索
+description: 只挂一个 web_search 与小额度，首字最快，适合快问快答与冒烟测试
+order: 30
+plugins:
+  - persona
+  - tool-web-search
+  - name: guard
+    config:
+      maxSearch: 3
+      maxFetch: 0
+      maxSteps: 4

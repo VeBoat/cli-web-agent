@@ -1,0 +1,51 @@
+{
+  "name": "cli-web-agent",
+  "version": "2.0.0",
+  "description": "A plugin-first, preset-driven web research agent for the terminal, inspired by DeepSeek Harness (Cordis). TypeScript + Node.js.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "bin": {
+    "cwa": "dist/main.js",
+    "cli-web-agent": "dist/main.js"
+  },
+  "files": [
+    "dist",
+    "presets",
+    "profiles",
+    "scripts",
+    "README.md",
+    ".env.example"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx src/main.ts",
+    "start": "node dist/main.js",
+    "tui": "node dist/main.js",
+    "ask": "node dist/main.js ask",
+    "search": "node dist/main.js search",
+    "fetch": "node dist/main.js fetch",
+    "presets": "node dist/main.js presets",
+    "doctor": "node dist/main.js doctor",
+    "bench": "node dist/main.js bench",
+    "smoke": "node scripts/smoke.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "iconv-lite": "^0.7.3",
+    "undici": "^7.30.5",
+    "unpdf": "^3.1.0",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

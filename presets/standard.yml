@@ -1,0 +1,22 @@
+id: standard
+name: 标准联网问答
+description: 完整能力组合：搜索、抓取正文、计算 + 解题规划、重复/额度治理、上下文压缩、证据核查
+order: 10
+plugins:
+  - persona
+  - planner
+  - tool-web-search
+  - tool-web-fetch
+  - tool-calculator
+  - name: guard
+    config:
+      maxSearch: 8
+      maxFetch: 6
+      maxSteps: 10
+      dedupe: 0.82
+  - name: compaction
+    config:
+      maxChars: 48000
+      keepRecentEvents: 10
+      keepToolOutputs: 3
+  - evidence

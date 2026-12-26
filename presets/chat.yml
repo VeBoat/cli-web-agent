@@ -1,0 +1,6 @@
+id: chat
+name: 纯对话
+description: 不挂任何工具，只靠模型自身知识作答（适合翻译、写作、改写、离线环境）
+order: 40
+plugins:
+  - persona
