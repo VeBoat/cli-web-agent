@@ -212,6 +212,105 @@ export function siteQueries(question: string, keywords?: string[]): string[] {
   return out;
 }
 
+// ───────────────────────────── 表格题 ─────────────────────────────
+
+/** 题面是否要求输出 Markdown 表格（整表输出、指定列名）。 */
+export function isTableQuestion(question: string): boolean {
+  const q = String(question ?? '');
+  if (/```markdown\s*\{?\s*数据内容|一整个\s*markdown\s*表格|不要拆分(?:成多个)?\s*markdown\s*表格/i.test(q)) return true;
+  if (/markdown\s*表格|markdown\s*table/i.test(q)) return true;
+  return /表格/.test(q) && /(?:列名|columns?\s*[:：]|依次为)/i.test(q);
+}
+
+/** 解析题面要求的表格列名；无法解析时返回空数组。 */
+export function extractTableColumns(question: string): string[] {
+  const q = String(question ?? '');
+  const patterns = [
+    /表格中的列名依次为\s*[:：]?\s*([^\n。；;]+)/i,
+    /列名依次为\s*[:：]?\s*([^\n。；;]+)/i,
+    /列名(?:为|是)\s*[:：]?\s*([^\n。；;]+)/i,
+    /columns?\s*(?:are|:)\s*([^\n.;]+)/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(q);
+    if (!m) continue;
+    const cols = m[1]
+      .split(/[，,、|；;]/)
+      .map((s) => s.replace(/[`"'“”‘’\s]/g, '').replace(/[。.]$/, ''))
+      .filter((s) => s.length >= 1 && s.length <= 24);
+    if (cols.length >= 2) return cols.slice(0, 12);
+  }
+  return [];
+}
+
+/** 表格题的逐列定向查询：把题面主题与列名组合，尽量让每个列都有独立证据来源。 */
+export function tableColumnQueries(question: string): string[] {
+  if (!isTableQuestion(question)) return [];
+  const cols = extractTableColumns(question);
+  if (cols.length === 0) return [];
+  const raw = String(question ?? '');
+  const head = raw.split(/请以|请将|请输出|输出格式|表格中的列名|列名依次|不要问我|Please\s+organize|format|columns?\s*:/i)[0] || raw;
+  const tokens = queryKeywords(head).filter((t) => t.length >= 2 && !/^\d{4}年?$/.test(t));
+  const topic = (tokens.slice(0, 3).join(' ') || head.slice(0, 24)).trim();
+  if (!topic) return [];
+  const out: string[] = [];
+  for (const col of cols) {
+    const name = col.replace(/[（(].*?[）)]/g, '').trim();
+    if (!name) continue;
+    out.push(`${topic} ${name}`.slice(0, 100));
+  }
+  return [...new Set(out)];
+}
+
+export interface TableAnswerStats {
+  rows: number;
+  cells: number;
+  filled: number;
+  emptyColumns: number;
+}
+
+const TABLE_PLACEHOLDER = /^(?:[-—–]+|N\/?A|null|none|未知|不详|待查|待补充|暂无|无|…+|\.{2,})$/i;
+
+/** 统计 Markdown 表格答案的数据行、非占位单元格数与整列为空的列数，用于判断是否需要补表。 */
+export function tableAnswerStats(answer: string): TableAnswerStats {
+  const tableLines = String(answer ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^\|.*\|$/.test(line));
+  if (tableLines.length < 2) return { rows: 0, cells: 0, filled: 0, emptyColumns: 0 };
+  const isSep = (line: string): boolean => /^\|(?:\s*:?-{2,}:?\s*\|)+$/.test(line.replace(/\s+/g, ''));
+  const rowsArr: string[][] = [];
+  for (const line of tableLines) {
+    if (isSep(line)) continue;
+    rowsArr.push(line.slice(1, -1).split('|').map((cell) => cell.trim()));
+  }
+  if (rowsArr.length < 2) return { rows: 0, cells: 0, filled: 0, emptyColumns: 0 };
+  const data = rowsArr.slice(1);
+  const cols = Math.max(...rowsArr.map((row) => row.length));
+  let cells = 0;
+  let filled = 0;
+  let emptyColumns = 0;
+  for (let c = 0; c < cols; c++) {
+    let colFilled = 0;
+    for (const row of data) {
+      const value = (row[c] ?? '').trim();
+      cells += 1;
+      if (value && !TABLE_PLACEHOLDER.test(value)) {
+        filled += 1;
+        colFilled += 1;
+      }
+    }
+    if (colFilled === 0) emptyColumns += 1;
+  }
+  return { rows: data.length, cells, filled, emptyColumns };
+}
+
+/** 表格答案是否明显不完整（只有表头、整表全占位、或某列全空），需要补表重试。 */
+export function tableAnswerNeedsRetry(answer: string): boolean {
+  const stats = tableAnswerStats(answer);
+  return stats.rows === 0 || stats.filled === 0 || stats.emptyColumns > 0;
+}
+
 /** 合并多组查询，去掉清洁后重复的，保持优先级顺序。 */
 export function mergeQueries(groups: string[][], max = 6): string[] {
   const out: string[] = [];

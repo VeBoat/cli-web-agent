@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseBenchArgs } from '../src/bench/runner.js';
-import { buildContext, completeTitlesFromContext, normalizeFinalAnswer, originQueries, selectPassages } from '../src/bench/helpers.js';
+import {
+  buildContext,
+  completeTitlesFromContext,
+  extractTableColumns,
+  isTableQuestion,
+  normalizeFinalAnswer,
+  originQueries,
+  selectPassages,
+  tableAnswerNeedsRetry,
+  tableAnswerStats,
+  tableColumnQueries,
+} from '../src/bench/helpers.js';
 import { BenchTrace, validateTraceRow } from '../src/bench/trace.js';
 
 describe('harness-bench 协议适配', () => {
@@ -77,5 +88,35 @@ describe('harness-bench 协议适配', () => {
       .toBe('《庄子·逍遥游》');
     expect(completeTitlesFromContext('《庄子·逍遥游》', '课文选自《庄子·逍遥游》'))
       .toBe('《庄子·逍遥游》');
+  });
+});
+
+describe('表格题支持', () => {
+  const q = '整理某系列年鉴 2010-2024 年的数据，包括年份、总产量、总导演、冠名商。请以一整个Markdown表格的格式输出整理后的数据，不要拆分。表格中的列名依次为：年份、总产量、总导演、冠名商。';
+
+  it('识别表格题并解析列名', () => {
+    expect(isTableQuestion(q)).toBe(true);
+    expect(isTableQuestion('普通的简答题，只要一个整数')).toBe(false);
+    expect(extractTableColumns(q)).toEqual(['年份', '总产量', '总导演', '冠名商']);
+  });
+
+  it('生成逐列定向查询', () => {
+    const qs = tableColumnQueries(q);
+    expect(qs.length).toBeGreaterThanOrEqual(3);
+    expect(qs.join(' ')).toContain('总导演');
+    expect(qs.join(' ')).toContain('冠名商');
+  });
+
+  it('统计表格完整性并判断是否需要补表', () => {
+    const empty = '| 年份 | 总产量 | 总导演 | 冠名商 |\n|---|---|---|---|';
+    expect(tableAnswerStats(empty).rows).toBe(0);
+    expect(tableAnswerNeedsRetry(empty)).toBe(true);
+    const partial = '| 年份 | 总产量 | 总导演 | 冠名商 |\n|---|---|---|---|\n| 2010 | - | 张三 | 某品牌 |\n| 2011 | - | 李四 | 某品牌 |';
+    const stats = tableAnswerStats(partial);
+    expect(stats.rows).toBe(2);
+    expect(stats.emptyColumns).toBe(1);
+    expect(tableAnswerNeedsRetry(partial)).toBe(true);
+    const full = '| 年份 | 总产量 | 总导演 | 冠名商 |\n|---|---|---|---|\n| 2010 | 120 | 张三 | 某品牌 |\n| 2011 | 135 | 李四 | 某品牌 |';
+    expect(tableAnswerNeedsRetry(full)).toBe(false);
   });
 });

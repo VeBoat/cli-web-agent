@@ -45,8 +45,8 @@ function htmlFragmentToText(html: string): string {
   let text = html
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|div|section|article|li|ul|ol|h[1-6]|tr|blockquote|pre|figure|figcaption|dd|dt|dl|header|footer|main|aside|table)>/gi, '\n')
-    .replace(/<(td|th)[^>]*>/gi, ' ')
-    .replace(/<\/(td|th)>/gi, ' ')
+    .replace(/<(?:td|th)[^>]*>/gi, ' | ')
+    .replace(/<\/(?:td|th)>/gi, ' ')
     .replace(/<[^>]+>/g, ' ');
   text = decodeEntities(text);
   const lines: string[] = [];

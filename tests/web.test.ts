@@ -215,3 +215,12 @@ describe('Fetcher：抓取、降级与缓存', () => {
     expect(fire.error).toContain('insufficient_credits');
   });
 });
+
+describe('HTML 表格抽取', () => {
+  it('表格单元格之间保留分隔符，便于按行还原数据', () => {
+    const page = extractHtml('<html><body><article><p>正文。</p><table><tr><th>名称</th><th>地区</th></tr><tr><td>甲</td><td>乙</td></tr></table></article></body></html>', 'https://example.com/t');
+    expect(page.text).toContain('名称');
+    expect(page.text.replace(/\s+/g, ' ')).toMatch(/名称\s*\|\s*地区/);
+    expect(page.text.replace(/\s+/g, ' ')).toMatch(/甲\s*\|\s*乙/);
+  });
+});

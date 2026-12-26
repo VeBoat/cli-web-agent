@@ -28,7 +28,7 @@ import { Env } from '../env.js';
 import { PROJECT_ROOT, VERSION } from '../paths.js';
 import { SearchService } from '../search/service.js';
 import { Fetcher } from '../web/fetcher.js';
-import { buildContext, chooseModel, cleanAnswerText, completeTitlesFromContext, evidenceSufficient, isPrimaryDocSource, extractImageUrls, fallbackQueries, hasImagePrompt, mergeQueries, normalizeFinalAnswer, originQueries, phraseQueries, pickDiverse, queryKeywords, rankHits, siteQueries, stripMarkdownImages, } from './helpers.js';
+import { buildContext, chooseModel, cleanAnswerText, completeTitlesFromContext, evidenceSufficient, extractImageUrls, extractTableColumns, isPrimaryDocSource, isTableQuestion, fallbackQueries, hasImagePrompt, mergeQueries, normalizeFinalAnswer, originQueries, phraseQueries, pickDiverse, queryKeywords, rankHits, siteQueries, stripMarkdownImages, tableAnswerNeedsRetry, tableAnswerStats, tableColumnQueries, } from './helpers.js';
 import { BenchTrace } from './trace.js';
 import { fetchRemoteImage } from './media.js';
 import { benchDebug, installProxyFetch, resetProxyAgents, setProxyHostWhitelist } from './proxy.js';
@@ -45,7 +45,8 @@ const PLAN_SYSTEM = `你是联网检索规划助手。请根据用户问题生�
 4. 至少给 2 条不同角度的改写：换同义表达，或搜索承载答案的页面类型（官网/公告/PDF/论文/百科/数据库）。
 5. 题面点名具体平台或站点时，加 1 条 \`site:域名\` 限定查询；涉及报告、公告、标准时加 1 条 \`filetype:pdf\` 或官网限定查询。
 6. 图片/OCR 给出的数字或文字线索直接用于检索。
-7. 只输出 JSON 数组，例如 ["查询一","查询二"]，不要 Markdown 代码块或解释。`;
+7. 表格题（要求输出一整张 Markdown 表格）：按列拆查询（「主题 + 列名 + 历年/名单/一览/统计」），并加 1 条检索官方名单、行业报告或 PDF 的查询，确保每一列都有独立数据来源。
+8. 只输出 JSON 数组，例如 ["查询一","查询二"]，不要 Markdown 代码块或解释。`;
 const ANSWER_SYSTEM = `你是严谨的检索问答助手。请根据【检索材料】回答【问题】，直接给出最终答案。
 
 要求：
@@ -55,7 +56,8 @@ const ANSWER_SYSTEM = `你是严谨的检索问答助手。请根据【检索材
 4. 材料中的表格、指标、公告或 PDF 内容优先采信官方/一手来源；取表格指标时核对对应行与表头单位，不要用摘要里的相近指标替代。多个来源矛盾时，选择与问题最吻合且来源最权威的。
 5. 图片/OCR 文本是题面的原始线索：若其中直接包含所问字段，以图片为准；否则从检索材料中取最新、最权威的信息。
 6. 若材料未直接写出答案，结合材料中的证据做合理推断并给出最可能的直接答案；不要输出「未查到」「无法确定」「未披露」之类回避语，也不要输出「（未核实）」。
-7. 仅当题面要求或允许附来源时，在答案下一行单独写「来源：<材料中出现过的真实 URL>」，优先官方/具体深层页面；不得编造 URL。`;
+7. 仅当题面要求或允许附来源时，在答案下一行单独写「来源：<材料中出现过的真实 URL>」，优先官方/具体深层页面；不得编造 URL。
+8. 表格题：必须按题面指定的列名和顺序输出一整张 Markdown 表格（表头 + 分隔行 + 数据行），不要拆成多张表、不要加解释；从材料中能查到的数据逐行填入，只有确实无来源的单元格才写 "-"；禁止只有表头、禁止整列留 "-"。`;
 const REFINE_SYSTEM = `你是审校编辑。请对照【检索材料】核对【草稿答案】，只输出修订后的最终答案。
 检查要点：
 - 题面要求的全部要素是否齐全、顺序是否正确、格式是否严格遵守（多要素用「；」、成对关系分行、严格格式题只留字面量）；
@@ -63,6 +65,7 @@ const REFINE_SYSTEM = `你是审校编辑。请对照【检索材料】核对【
 - 是否优先采用了官方/一手来源（官方公告、PDF、官网）而非二手转述；多来源矛盾时是否选择了最权威、最匹配的；
 - 图片/OCR 直接给出的字段是否以图片为准；
 - 删除「答案：」等前缀、解释和无关内容；仅在题面要求时保留一行真实来源 URL；
+- 若是表格题：保留完整 Markdown 表格（表头 + 分隔行 + 全部数据行），不得删行、不得改成文字说明，也不得把已填的数据改回 "-"；
 - 不要输出「无需修改」「无需改动」之类的话或解释，直接输出最终答案。`;
 const FOLLOWUP_SYSTEM = `你是联网检索规划助手。根据【问题】和【已得到的搜索结果标题/摘要】，生成 3~4 条新的搜索查询，用来补齐仍然缺失的信息。
 要求：
@@ -1315,6 +1318,11 @@ export async function runBench(argv, opts = {}) {
         }
         // 规则查询/相关性打分用「题面文字 + 图片可读文本」，不掺入图片说明模板里的噪声词
         const evidenceQuestion = `${textual} ${readableImageText}`.trim() || prompt;
+        // 表格题（要求输出一整张 Markdown 表格）：走逐列检索 + 补表流程，避免整表留 "-" 或只有表头
+        const tableTask = isTableQuestion(evidenceQuestion);
+        const tableCols = tableTask ? extractTableColumns(evidenceQuestion) : [];
+        if (tableTask)
+            log(`[bench] 表格题模式：列名 ${tableCols.length > 0 ? tableCols.join(' | ') : '（未解析到列名）'}`);
         // 1.5) 让模型先主动调用一次 web_search 工具（平台「工具调用检查」要求网关记录到模型发起的工具调用）
         let toolQueries = [];
         if (!preflightLike && clock.leftMs > 9000) {
@@ -1350,12 +1358,13 @@ export async function runBench(argv, opts = {}) {
             toolQueries,
             phrases,
             origin,
+            tableColumnQueries(evidenceQuestion),
             planned.slice(0, longRun ? 6 : 5),
             quoted,
             fallbackQueries(evidenceQuestion),
             siteQueries(prompt, keywords),
             siteQueries(modelQuestion, keywords),
-        ], longRun ? 8 : 6);
+        ], tableTask ? 10 : (longRun ? 8 : 6));
         if (queries.length === 0)
             queries.push((evidenceQuestion || prompt).slice(0, 80));
         log(`[bench] 检索计划（${queries.length}）：${JSON.stringify(queries)}`);
@@ -1412,14 +1421,14 @@ export async function runBench(argv, opts = {}) {
         const fetchEnabled = env.get('BENCH_FETCH') !== '0';
         const triedUrls = new Set();
         if (ranked.length > 0 && fetchEnabled) {
-            const candidates = pickDiverse(ranked, longRun ? 12 : 8, 2);
+            const candidates = pickDiverse(ranked, tableTask ? (longRun ? 16 : 10) : (longRun ? 12 : 8), 2);
             for (const hit of candidates)
                 triedUrls.add(hit.url);
             benchDebug(`phase: fetch start candidates=${candidates.length} elapsed=${clock.usedSec().toFixed(1)}s`);
             const fetched = await runFetchPhase(candidates, env, clock, log);
             benchDebug(`phase: fetch done elapsed=${clock.usedSec().toFixed(1)}s`);
-            addFetchedDocs(fetched, longRun ? 14 : 10);
-            addSnippetDocs(ranked, longRun ? 16 : 12);
+            addFetchedDocs(fetched, tableTask ? 18 : (longRun ? 14 : 10));
+            addSnippetDocs(ranked, tableTask ? 20 : (longRun ? 16 : 12));
             log(`[bench] 证据入池 ${docs.length} 条（正文 ${fetched.filter((item) => item.doc).length} 条，已用 ${clock.usedSec().toFixed(1)}s）`);
         }
         else {
@@ -1454,11 +1463,11 @@ export async function runBench(argv, opts = {}) {
                 ranked = dedupe(rankHits([...outcomes, ...more], evidenceQuestion));
                 const fresh = ranked.filter((hit) => !triedUrls.has(hit.url));
                 if (fresh.length > 0 && fetchEnabled && clock.leftSec() > (longRun ? 30 : 20)) {
-                    const moreCandidates = pickDiverse(fresh, longRun ? 8 : 5, 2);
+                    const moreCandidates = pickDiverse(fresh, tableTask ? (longRun ? 12 : 6) : (longRun ? 8 : 5), 2);
                     for (const hit of moreCandidates)
                         triedUrls.add(hit.url);
                     const fetchedMore = await runFetchPhase(moreCandidates, env, clock, log);
-                    addFetchedDocs(fetchedMore, longRun ? 20 : 16);
+                    addFetchedDocs(fetchedMore, tableTask ? 24 : (longRun ? 20 : 16));
                 }
                 addSnippetDocs(ranked, longRun ? 18 : 14);
                 log(`[bench] 补充召回 ${moreHits} 条 → 累计材料 ${docs.length} 条（已用 ${clock.usedSec().toFixed(1)}s）`);
@@ -1487,6 +1496,9 @@ export async function runBench(argv, opts = {}) {
             }
             if (isPrimaryDocSource(doc.source))
                 score += 1.5;
+            // 表格题优先采用名单/名录/一览/统计/报告类页面，这类页面才可能承载整张表的数据
+            if (tableTask && /名单|名录|一览|列表|排名|排行|统计|报告|数据|list|ranking|statistics|report/i.test(`${doc.title ?? ''} ${doc.url ?? ''}`))
+                score += 1.2;
             // 字典/单字释义页对非字词释义题没有帮助，降权避免挤掉新闻/百科正文
             const title = String(doc.title ?? '');
             const askWordMeaning = /拼音|读音|部首|笔画|字义|释义|的意思|汉字|词语/.test(evidenceQuestion);
@@ -1534,15 +1546,20 @@ export async function runBench(argv, opts = {}) {
             log(`[bench] 材料相关性过滤：${docs.length} → ${contextDocs.length} 条`);
         }
         const context = buildContext(contextDocs.length > 0 ? contextDocs : docs, modelQuestion, {
-            totalChars: longRun ? 32_000 : 46_000,
-            perDocChars: longRun ? 6000 : 6500,
+            totalChars: longRun ? (tableTask ? 40_000 : 32_000) : 46_000,
+            perDocChars: tableTask ? 7000 : (longRun ? 6000 : 6500),
             extraQueries: allQueries,
         });
+        const allowedUrls = [...docs.map((doc) => doc.url), ...ranked.map((hit) => hit.url)];
+        const tableSpec = tableTask
+            ? `\n\n（本题要求输出一整张 Markdown 表格：表头为 ${tableCols.length > 0 ? `| ${tableCols.join(' | ')} |` : '题面指定的列名'}；逐行填入能从材料中找到的数据，只有确实无来源的单元格才写 "-"；禁止只输出表头，禁止整列留 "-"。）`
+            : '';
+        const answerContext = tableTask ? `${context}${tableSpec}` : context;
         // 给审校/硬时限留出余量：至少留 5s，密集预算下保证初稿能在看门狗前完成
         const reserveMs = totalSec >= 100 ? 22_000 : Math.max(3000, Math.min(6000, Math.floor(totalSec * 120)));
         const answerTimeoutMs = Math.min(longRun ? 70_000 : 45_000, Math.max(6000, clock.leftMs - reserveMs));
         benchDebug(`phase: answer start timeoutMs=${answerTimeoutMs} elapsed=${clock.usedSec().toFixed(1)}s`);
-        let draft = await answerWithLlm(llm, modelQuestion, context || '（本轮检索没有获得可用材料，请基于你确定的知识给出最可能的直接答案）', answerTimeoutMs);
+        let draft = await answerWithLlm(llm, modelQuestion, answerContext || '（本轮检索没有获得可用材料，请基于你确定的知识给出最可能的直接答案）', answerTimeoutMs);
         if (!draft && clock.leftMs > 16000) {
             // 推理模型在长材料/长输出题上可能耗尽响应预算或触发网关超时，返回空正文；
             // 用更短的材料 + 尽量简洁的指令重试，并给足时间（过短会在生成中途被掐断）。
@@ -1555,10 +1572,31 @@ export async function runBench(argv, opts = {}) {
             log('[bench] 二次重试仍为空，改用极简模式');
             draft = await answerWithLlm(llm, modelQuestion, '（检索材料暂缺，请基于你已有的知识直接给出最可能的最终答案，尽量简短。）', Math.min(12_000, Math.max(4000, clock.leftMs - 8000)));
         }
-        const allowedUrls = [...docs.map((doc) => doc.url), ...ranked.map((hit) => hit.url)];
         if (draft) {
             draft = normalizeFinalAnswer(draft, { question: textual, allowedUrls }) || draft;
             draft = completeTitlesFromContext(draft, context);
+        }
+        // 表格题兜底补表：初稿只有表头、整表全占位或某列全空时，用更明确的补表提示再生成一次，取更完整的一版
+        if (tableTask && clock.leftSec() > 24) {
+            const before = tableAnswerStats(draft);
+            if (!draft || tableAnswerNeedsRetry(draft)) {
+                log(`[bench] 表格不完整（rows=${before.rows} filled=${before.filled}/${before.cells} emptyCols=${before.emptyColumns}），补表重试`);
+                const fillCtx = buildContext(contextDocs.length > 0 ? contextDocs : docs, modelQuestion, {
+                    totalChars: longRun ? 36_000 : 24_000,
+                    perDocChars: 7000,
+                    extraQueries: allQueries,
+                });
+                const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}`;
+                const fillTimeout = Math.min(longRun ? 60_000 : 30_000, Math.max(8000, clock.leftMs - 12_000));
+                const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout);
+                if (filled) {
+                    const normalizedFill = normalizeFinalAnswer(filled, { question: textual, allowedUrls }) || filled;
+                    const next = tableAnswerStats(normalizedFill);
+                    log(`[bench] 补表结果 rows=${next.rows} filled=${next.filled}/${next.cells} emptyCols=${next.emptyColumns}`);
+                    if (next.filled > before.filled || next.rows > before.rows)
+                        draft = normalizedFill;
+                }
+            }
         }
         if (draft)
             bestAnswer = draft;
@@ -1566,11 +1604,11 @@ export async function runBench(argv, opts = {}) {
         debugInfo.draft = draft.slice(0, 1000);
         debugInfo.contextChars = context.length;
         // 6) 剩余时间充足时审校一遍（预检安全模式下时间不足则跳过，保证先交出初稿）
-        if (draft && clock.leftSec() > (longRun ? 17 : 12)) {
+        if (draft && clock.leftSec() > (tableTask ? 26 : (longRun ? 17 : 12))) {
             const refineTimeoutMs = Math.min(longRun ? 40_000 : 28_000, Math.max(4000, clock.leftMs - 8000));
             const refineCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, longRun ? 7 : 6), modelQuestion, {
-                totalChars: longRun ? 28_000 : 22_000,
-                perDocChars: longRun ? 5500 : 4500,
+                totalChars: longRun ? (tableTask ? 36_000 : 28_000) : 22_000,
+                perDocChars: tableTask ? 6500 : (longRun ? 5500 : 4500),
                 extraQueries: allQueries,
             });
             const better = await refineWithLlm(llm, modelQuestion, refineCtx || context.slice(0, 22_000), draft, refineTimeoutMs);
