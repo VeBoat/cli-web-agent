@@ -404,6 +404,49 @@ async function completeOnce(llm, messages, opts) {
         clearTimeout(timer);
     }
 }
+/**
+ * 流式取回一次模型输出：部分网关对非流式请求有约 50s 的硬超时，长表格/长答案会被截成空正文；
+ * 流式请求能持续接收增量，且即使超时也能保留已经生成的部分文本。
+ */
+async function streamOnce(llm, messages, opts) {
+    const ms = Math.max(1000, Math.floor(opts.timeoutMs));
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+        try {
+            controller.abort(new Error('TimeoutError'));
+        }
+        catch {
+            // ignore
+        }
+    }, ms);
+    timer.unref?.();
+    const startedAt = Date.now();
+    let text = '';
+    try {
+        benchDebug(`llm.stream start timeoutMs=${ms} model=${llm.model ?? '?'}`);
+        for await (const chunk of llm.stream({
+            model: llm.model,
+            messages,
+            temperature: opts.temperature,
+            maxTokens: opts.maxTokens,
+            signal: controller.signal,
+        })) {
+            if (chunk.type === 'text')
+                text += chunk.text;
+        }
+        benchDebug(`llm.stream ok elapsed=${Date.now() - startedAt}ms chars=${text.length}`);
+        return text.trim();
+    }
+    catch (error) {
+        benchDebug(`llm.stream failed elapsed=${Date.now() - startedAt}ms chars=${text.length}: ${errText(error)}`);
+        if (text.trim())
+            return text.trim();
+        throw error;
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 // ───────────────────────────── 模型工具调用（网关要求至少记录一次）─────────────────────────────
 const WEB_SEARCH_TOOL = {
     type: 'function',
@@ -943,11 +986,20 @@ async function runFetchPhase(candidates, env, clock, log) {
     }
 }
 async function answerWithLlm(llm, question, context, timeoutMs) {
+    const messages = [
+        { role: 'system', content: ANSWER_SYSTEM },
+        { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n请给出最终答案。` },
+    ];
     try {
-        const text = await completeOnce(llm, [
-            { role: 'system', content: ANSWER_SYSTEM },
-            { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n请给出最终答案。` },
-        ], { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
+        const streamed = await streamOnce(llm, messages, { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
+        if (streamed)
+            return cleanAnswerText(streamed);
+    }
+    catch {
+        // 流式不可用时回退到非流式
+    }
+    try {
+        const text = await completeOnce(llm, messages, { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
         return cleanAnswerText(text);
     }
     catch {
@@ -955,11 +1007,20 @@ async function answerWithLlm(llm, question, context, timeoutMs) {
     }
 }
 async function refineWithLlm(llm, question, context, draft, timeoutMs) {
+    const messages = [
+        { role: 'system', content: REFINE_SYSTEM },
+        { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n【草稿答案】\n${draft}\n\n请只输出审校后的最终答案。` },
+    ];
     try {
-        const text = await completeOnce(llm, [
-            { role: 'system', content: REFINE_SYSTEM },
-            { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n【草稿答案】\n${draft}\n\n请只输出审校后的最终答案。` },
-        ], { timeoutMs, temperature: 0, maxTokens: 14_000 });
+        const streamed = await streamOnce(llm, messages, { timeoutMs, temperature: 0, maxTokens: 14_000 });
+        if (streamed)
+            return cleanAnswerText(streamed);
+    }
+    catch {
+        // 流式不可用时回退到非流式
+    }
+    try {
+        const text = await completeOnce(llm, messages, { timeoutMs, temperature: 0, maxTokens: 14_000 });
         return cleanAnswerText(text);
     }
     catch {
