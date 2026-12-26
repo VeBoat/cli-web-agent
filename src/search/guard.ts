@@ -2,7 +2,7 @@
  * search/guard.ts —— 搜索引擎的「礼貌访问」与熔断：
  *   - pace(): 同一引擎两次请求之间保持最小间隔，避免短时间突发请求触发验证码/封禁；
  *   - coolDown()/coolingDown(): 某引擎被验证码/风控拦截后写入熔断状态（文件持久化，
- *     跨 bench 子进程生效），在冷却期内直接跳过该引擎，改用其它引擎或站点适配器。
+ *     跨 bench 子进程生效），在冷却期内直接跳过该引擎，改用其它引擎或降级路径。
  */
 import fs from 'node:fs';
 import path from 'node:path';

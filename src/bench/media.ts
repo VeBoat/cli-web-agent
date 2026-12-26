@@ -1,0 +1,117 @@
+/**
+ * bench/media.ts —— 面向不稳定网络的通用媒体/页面下载工具。
+ *
+ * Node 的 fetch 在部分网络环境（IPv6/DNS 异常、连接被重置等）会超时或失败，而系统 curl
+ * 通常仍可访问；这里提供带 curl 兜底的远程图片下载，供题面图片与读图链路复用。
+ * 不依赖具体题目或站点，也不包含任何答案/规则。
+ */
+import { spawn } from 'node:child_process';
+
+import { BROWSER_UA } from '../utils/http.js';
+
+const IPHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+
+/**
+ * 用系统 curl 下载二进制内容（fetch 失败时的兜底）。
+ * 注意：Node fetch 的 Range 头写 "bytes=0-262143"，而 curl -r 只认 "0-262143"，
+ * 传入时统一去掉 "bytes=" 前缀，否则会发出非法 Range 被服务器回 416。
+ */
+function curlFetch(
+  url: string,
+  opts: {
+    ua?: string;
+    timeoutMs?: number;
+    referer?: string;
+    range?: string;
+    maxBytes?: number;
+    compressed?: boolean;
+    onInfo?: (line: string) => void;
+  } = {},
+): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const timeoutMs = Math.max(2000, opts.timeoutMs ?? 8000);
+    const args = [
+      '-sS',
+      '-L',
+      ...(opts.compressed === false ? [] : ['--compressed']),
+      '--max-time',
+      String(Math.max(2, Math.ceil(timeoutMs / 1000))),
+      '-A',
+      opts.ua || BROWSER_UA,
+    ];
+    if (opts.referer) args.push('-e', opts.referer);
+    if (opts.range) args.push('-r', opts.range.replace(/^bytes=/i, ''));
+    args.push(url);
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn('curl', args, { windowsHide: true });
+    } catch {
+      resolve(null);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    let stderr = '';
+    const limit = opts.maxBytes ?? 20 * 1024 * 1024;
+    const finish = (value: Buffer | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch { /* ignore */ }
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(chunks.length > 0 ? Buffer.concat(chunks) : null), timeoutMs + 1500);
+    child.stdout?.on('data', (data: Buffer) => {
+      size += data.length;
+      if (size > limit) {
+        finish(null);
+        return;
+      }
+      chunks.push(data);
+    });
+    child.stderr?.on('data', (data: Buffer) => {
+      if (stderr.length < 400) stderr += data.toString('utf8');
+    });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => {
+      const detail = stderr.replace(/\s+/g, ' ').trim().slice(0, 120);
+      opts.onInfo?.(`curl exit=${code ?? '?'} bytes=${size}${detail ? ` err=${detail}` : ''}`);
+      if (code === 0 || chunks.length > 0) finish(Buffer.concat(chunks));
+      else finish(null);
+    });
+  });
+}
+
+/**
+ * 通用远程图片下载：Node fetch 失败/超时后自动用系统 curl 兜底，可选 Referer 绕过图床防盗链。
+ * 返回图片 Buffer；两种方式都失败时返回 null。
+ */
+export async function fetchRemoteImage(
+  url: string,
+  opts: { ua?: string; timeoutMs?: number; referer?: string } = {},
+): Promise<Buffer | null> {
+  const timeoutMs = Math.max(3000, opts.timeoutMs ?? 15_000);
+  const ua = opts.ua || IPHONE_UA;
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': ua,
+        Accept: 'image/*,*/*;q=0.8',
+        ...(opts.referer ? { Referer: opts.referer } : {}),
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(Math.min(8000, timeoutMs)),
+    });
+    if (res.ok) {
+      const type = res.headers.get('content-type') || '';
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 0 && buf.length <= 15 * 1024 * 1024 && (/image\//i.test(type) || /\.(?:jpe?g|png|webp|gif)(?:\?|$)/i.test(url))) return buf;
+    }
+  } catch {
+    // 用 curl 兜底
+  }
+  const fallback = await curlFetch(url, { ua, timeoutMs, referer: opts.referer, maxBytes: 15 * 1024 * 1024 });
+  return fallback && fallback.length > 0 ? fallback : null;
+}

@@ -462,7 +462,7 @@ export interface PassageOptions {
 
 /**
  * 从长正文里挑与题面最相关的段落（按词的命中密度打分，保持原文顺序）。
- * 对财报/公告这类几万字 PDF 特别有用：直接截断会漏掉关键数字。
+ * 对几万字的长 PDF/长文特别有用：直接截断会漏掉关键数字。
  */
 export function selectPassages(text: string, opts: PassageOptions): string {
   const source = String(text ?? '').replace(/\r\n?/g, '\n').trim();
@@ -502,8 +502,8 @@ export function selectPassages(text: string, opts: PassageOptions): string {
       used += unit.text.length + 2;
     }
   } else {
-    // 预留约 1/4 预算给相邻行：公告/财报的表格常被抽成「科目名」「数值1」「数值2」多行，
-    // 数值行本身不含题面词、拿不到分，只选高分行会只剩「上市开支」而丢掉后面的 5,733。
+    // 预留约 1/4 预算给相邻行：表格常被拆成「条目名」「数值1」「数值2」多行，
+    // 数值行本身不含题面词、拿不到分，只选高分行会丢掉紧跟在条目名后面的数值。
     const coreLimit = Math.max(300, Math.floor(maxChars * 0.72));
     for (const unit of ranked) {
       if (unit.score <= 0) break;
@@ -553,52 +553,16 @@ export interface ContextOptions {
   extraQueries?: string[];
 }
 
-/** 一手材料：站点适配器结果、官方公告 PDF、以及检索时直接抓到的 PDF。 */
+/** 一手材料：检索时直接抓到的 PDF（常含网页摘要里没有的表格/细节数据，优先于普通网页）。 */
 export function isPrimaryDocSource(source?: string): boolean {
-  return source === 'official-pdf' || source === 'pdf' || /^site-/.test(source ?? '');
+  return source === 'pdf';
 }
 
-// 中文题面问财报/公告科目时，英文版 PDF（港交所/海外披露）里对应的是英文科目名；
-// 补一组通用英文财务词，让长 PDF 摘录能命中表格行（如 上市开支 → listing expenses）。
-const FINANCE_TERM_MAP: Array<[RegExp, string[]]> = [
-  [/上市(?:开支|费用)/, ['listing expense', 'listing expenses']],
-  [/研发/, ['research and development']],
-  [/毛利/, ['gross profit']],
-  [/净亏损|净利润|亏损/, ['loss for the period', 'net loss', 'net profit']],
-  [/收入|营收|营业收入/, ['revenue']],
-  [/销售.{0,4}(?:开支|费用)|营销/, ['selling and marketing', 'sales and marketing']],
-  [/行政.{0,4}(?:开支|费用)|管理费用/, ['administrative expenses']],
-  [/股份支付|股权激励/, ['share-based payment']],
-  [/所得税/, ['income tax']],
-  [/现金/, ['cash']],
-  [/雇员|员工/, ['employee']],
-  [/经调整|调整后/, ['adjusted']],
-  [/非国际财务报告准则/, ['non-IFRS']],
-  [/中期/, ['interim']],
-  [/业绩/, ['results']],
-  [/开支|费用/, ['expenses']],
-  [/成本/, ['cost of']],
-  [/资产/, ['assets']],
-  [/负债/, ['liabilities']],
-  [/美元/, ['US$']],
-  [/千美元/, ["USD'000"]],
-];
-
-/** 为官方/英文 PDF 摘录补充的英文财务关键词（只取题面出现过概念的对应英文词）。 */
-export function financeEnglishTerms(question: string): MatchTerm[] {
-  const out: MatchTerm[] = [];
-  for (const [re, words] of FINANCE_TERM_MAP) {
-    if (!re.test(question)) continue;
-    for (const word of words) out.push({ term: word.toLowerCase(), weight: 3 });
-  }
-  return out;
-}
-
-/** 把证据文档拼成作答用的材料块，按文档数均分篇幅并做段落级摘录。 */
+/** 把证据文档拼成作答用的材料块：按文档数分配篇幅，正文做段落级摘录（渐进式披露，只把相关片段交给模型）。 */
 export function buildContext(docs: EvidenceDoc[], question: string, opts: ContextOptions = {}): string {
   const totalChars = Math.max(1000, opts.totalChars ?? 42_000);
   const perDocMax = Math.max(600, opts.perDocChars ?? 6_000);
-  // 一手材料（适配器/公告 PDF）排在前面：先拿到预算，避免被普通网页挤到后面只截到开头
+  // 一手材料（PDF）排在前面：先拿到预算，避免被普通网页挤到后面只截到开头
   const filtered = docs
     .map((doc, order) => ({ doc, order }))
     .filter(({ doc }) => (doc.text && doc.text.trim()) || (doc.snippet && doc.snippet.trim()));
@@ -612,9 +576,8 @@ export function buildContext(docs: EvidenceDoc[], question: string, opts: Contex
 
   const extraTerms = opts.extraQueries ? matchTerms(opts.extraQueries.join(' ')) : [];
   const terms = mergeTerms(matchTerms(question), extraTerms);
-  const financeTerms = financeEnglishTerms(question);
   const perDoc = Math.max(900, Math.min(perDocMax, Math.floor((totalChars - 600) / docsList.length)));
-  // 一手材料可占用的上限（约 45% 总预算，且至少 perDoc）
+  // 一手材料可占用的上限（约 45% 总预算，且至少 perDoc），避免把普通网页的证据挤空
   const primaryCap = Math.max(perDoc, Math.floor(totalChars * 0.45));
 
   const blocks: string[] = [];
@@ -626,11 +589,10 @@ export function buildContext(docs: EvidenceDoc[], question: string, opts: Contex
     const text = String(doc.text ?? '').trim();
     const isSnippet = !text;
     const raw = text || String(doc.snippet ?? '').trim();
-    const isPdf = doc.source === 'official-pdf' || doc.source === 'pdf';
-    const isSiteAdapter = /^site-/.test(doc.source ?? '');
-    // 官方公告/财报 PDF 的关键数字（如 Non-IFRS 调整表、附注表）常在正文中后段；给这类材料优先预算，
-    // 超预算时按（中文题面词 + 英文财务词）摘录命中行及相邻行，而不是简单截断开头。
-    const wanted = isPdf || isSiteAdapter
+    const isPdf = doc.source === 'pdf';
+    // PDF 的图表/附注常在正文中后段：给这类材料优先预算，
+    // 超预算时按题面/查询词摘录命中行及相邻行，而不是简单截断开头。
+    const wanted = isPdf
       ? Math.min(raw.length + 80, primaryCap)
       : perDoc;
     const budget = Math.min(Math.max(perDoc, wanted), remaining - header.length - 40);
@@ -638,13 +600,10 @@ export function buildContext(docs: EvidenceDoc[], question: string, opts: Contex
     let excerpt: string;
     if (isSnippet) {
       excerpt = raw.length > budget ? `${raw.slice(0, budget)}…` : raw;
-    } else if (isSiteAdapter) {
-      // 适配器返回的是已整理的关键事实/读数（放在文首），保留连续正文
-      excerpt = raw.length > budget ? `${raw.slice(0, budget)}…` : raw;
     } else if (isPdf) {
       excerpt = raw.length <= budget
         ? raw
-        : selectPassages(raw, { maxChars: budget, terms: mergeTerms(terms, financeTerms) });
+        : selectPassages(raw, { maxChars: budget, terms });
     } else {
       excerpt = selectPassages(raw, { maxChars: budget, terms });
     }
@@ -658,8 +617,8 @@ export function buildContext(docs: EvidenceDoc[], question: string, opts: Contex
 }
 
 /**
- * 书名全称补全：若答案里写的是《X》这种简称，而材料里同一本书以带间隔号的全称出现（《A·X》或 A·X），
- * 自动补成《A·X》（如把《考工记》补成《周礼·考工记》），避免因省写前缀被判错。
+ * 作品全称一致性：若答案写的是《X》这种简称，而材料里同一作品以带间隔号的全称出现（《A·X》或 A·X），
+ * 自动补成材料中的全称并按材料纠正写错的前缀，保证答案与原始出处一致。
  */
 export function completeTitlesFromContext(answer: string, context: string): string {
   if (!answer || !context) return answer;
@@ -681,7 +640,7 @@ export function completeTitlesFromContext(answer: string, context: string): stri
     const key = title.trim().replace(/[•・]/g, '·');
     if (!key) return whole;
     if (key.includes('·')) {
-      // 草稿自己带了间隔号但与材料不一致（如把《周礼·考工记》写成《周公·考工记》）时，按材料全称纠正
+      // 草稿自己带了间隔号但与材料不一致时，按材料中的全称纠正
       if (context.includes(key)) return whole;
       const suffix = key.split('·').pop() ?? '';
       const full = suffix ? candidates.get(suffix) : undefined;
@@ -739,9 +698,7 @@ function scoreSourceUrl(url: string, question: string, answer: string, orderBonu
   const noisy = /(baidu\.com|baike\.|zhidao\.|zhihu\.com|csdn\.net|sohu\.com|sina\.com\.cn|163\.com|qq\.com|toutiao\.com|weibo\.(?:com|cn)|douyin\.com|xiaohongshu\.com|bilibili\.com|sogou\.com|so\.com|bing\.com|google\.|eastmoney|stockstar|hexun|jrj\.com|10jqka|xueqiu|thepaper\.cn|chinaz\.com)/i;
   if (noisy.test(host)) score -= 60;
   if (/\.(?:gov|edu)(?:\.[a-z]{2})?$/i.test(host) || host.endsWith('.ac.cn') || host.includes('.gov.') || /\.ac\.[a-z]{2}$/i.test(host)) score += 35;
-  // 国际组织/标准组织官网与官方披露平台
-  if (/(?:^|\.)(?:un|unesco|who|iso|ietf|w3|oecd|worldbank|ipcc|bipm)\.(?:org|int|ch)$/i.test(host)) score += 40;
-  if (/(?:^|\.)(?:hkexnews\.hk|hkex\.com\.hk|sse\.com\.cn|szse\.cn|cninfo\.com\.cn|sec\.gov)$/i.test(host)) score += 35;
+  if (/\.int$/i.test(host)) score += 40;
   const segs = path.split('/').filter(Boolean);
   if (segs.length === 0 || (segs.length === 1 && /^(?:zh|en|index\.html?)$/i.test(segs[0]))) score -= 40;
   else score += Math.min(15, segs.length * 5);
@@ -749,23 +706,6 @@ function scoreSourceUrl(url: string, question: string, answer: string, orderBonu
   for (const m of `${answer} ${question}`.matchAll(/(?<!\d)\d{3,}(?!\d)/g)) nums.add(m[0].replace(/,/g, ''));
   for (const n of nums) if (path.includes(n)) score += 45;
   return score;
-}
-
-/** 中文题里，官方站点 URL 若带多语言路径（/en/、/fr/ 等），优先改写为 /zh/ 版本；其余保持原 URL。 */
-function localizeOfficialUrl(url: string, question: string, answer: string): string {
-  try {
-    const u = new URL(url);
-    const zh = /[\u4e00-\u9fff]/.test(`${question} ${answer}`);
-    if (!zh) return url;
-    // 仅对常见国际组织/标准组织官网，且路径为 /<语言>/list|page|news|item/... 形态时改写
-    if (/(?:^|\.)(?:un|unesco|who|iso|ietf|w3|oecd|worldbank|ipcc|bipm)\.(?:org|int|ch)$/i.test(u.hostname)) {
-      const m = /^\/(?:en|fr|es|ar|ru)\/(list|page|news|item)\/(.+)$/i.exec(u.pathname);
-      if (m) return `${u.protocol}//${u.host}/zh/${m[1]}/${m[2]}`;
-    }
-  } catch {
-    // keep raw
-  }
-  return url;
 }
 
 /**
@@ -825,12 +765,6 @@ export function normalizeFinalAnswer(
     const core = normalize(inner);
     return core.length >= 2 && normalize(before).includes(core) ? '' : whole;
   });
-  // 成对/分组对应关系（如「10^m：值」这类多组映射）：每组单独一行，行末不加句号
-  if ((s.match(/\d+\^[-+]?\d+\s*[：:]/g) ?? []).length >= 2) {
-    s = s.replace(/[；;]\s*(?=\d+\^[-+]?\d+\s*[：:])/g, '\n')
-      .replace(/^(\d+\^[-+]?\d+\s*[：:].*?)[。.]$/gm, '$1')
-      .replace(/[。.]\s*$/, '');
-  }
   s = s.replace(/[ \t]{2,}/g, ' ').trim();
 
   const urlRe = /https?:\/\/[^\s<>"'）)】\]，。；;]+/gi;
@@ -864,12 +798,11 @@ export function normalizeFinalAnswer(
     let pick = '';
     let best = -Infinity;
     candidates.forEach((item, idx) => {
-      const localized = localizeOfficialUrl(item, question, s);
       const bonus = Math.max(0, 12 - idx * 0.1) + (valid.includes(item) ? 4 : 0);
-      const score = scoreSourceUrl(localized, question, s, bonus);
+      const score = scoreSourceUrl(item, question, s, bonus);
       if (score > best) {
         best = score;
-        pick = localized;
+        pick = item;
       }
     });
     if (pick) s = s ? `${s}\n来源：${pick}` : `来源：${pick}`;

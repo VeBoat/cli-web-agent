@@ -222,6 +222,22 @@ npm start                                # 进入 TUI
 - 产物：当前目录写入 `answer.txt` 与 `trace.jsonl`（只含 `seq/turn/time/role/content` 五字段，`time` 为毫秒整数，最后一行 `assistant`）；stdout 只输出一组 `<hb_result>{answer,outputs,trace}</hb_result>`；日志只走 stderr。
 - 所有输出/日志/轨迹都会把平台凭据、临时代理的用户名密码替换成 `***`（凭据只出现在 `Authorization` 请求头里）。
 
+### 7.1 通用版设计：专业 Agent 流程与渐进式披露
+
+本分支（`exam-general`）面向随机题目的通用联网问答评测：不包含针对具体题目/旧榜单的站点适配器或答案模板，只保留可复用的通用能力；历史实验代码保存在 git tag `baseline-v19` 中，不参与本分支的构建与运行。
+
+单题执行遵循「由粗到细、按需展开」的渐进式披露（progressive disclosure）流程，把 180 秒预算优先花在信息增益最高的步骤：
+
+1. **任务理解**：解析题面与图片线索（下载题面图片 → OCR + 通用视觉读图），区分显式格式约束与需要检索的事实要素。
+2. **查询规划**：LLM 生成 4~8 条互补查询（实体拆解、精确短语、英文别名、`site:`/`filetype:pdf` 限定），并用规则兜底生成来源/平台定向查询；题面图片线索直接进入查询。
+3. **多源检索**：多引擎并发搜索 + URL 归一化 + 加权融合排序，只向后看标题/摘要，不立刻抓取全部页面。
+4. **选择性取证**：按来源多样性从排序结果中挑选候选，抓取正文/PDF；失败自动降级摘要，单页失败不阻塞整体。
+5. **证据组织**：对材料做相关性打分与筛选，把检索直接命中的 PDF 作为一手材料优先保留；上下文按文档分配预算。
+6. **渐进式上下文构建**（`src/bench/helpers.ts` 的 `buildContext` / `selectPassages`）：长文不做整篇截断，而是先按题面/查询词匹配段落与表格行，再为命中行补充相邻行（还原被拆成多行的表格数值），在有限上下文里只呈现与问题最相关的证据片段。
+7. **作答**：系统提示只规定通用的答案组织与格式遵循原则（严格按题面格式、忠实于材料、单位换算、来源仅取材料中真实 URL），不注入任何具体题目知识。
+8. **核验与修订**：证据不足时触发二轮补充检索；剩余时间充足时由审校模型对照同一证据集复核草稿并输出终稿。
+9. **通用容错**：Node fetch 不稳定时，媒体/页面下载自动降级系统 `curl`；所有检索/抓取/模型调用都有超时与降级路径，保证看门狗触发前写出 `answer.txt` 与 `trace.jsonl`。
+
 本机自测：
 
 ```bash
@@ -233,7 +249,7 @@ chmod +x run-agent.sh
 交给平台：
 
 ```bash
-cd ~ && harness-bench run --data-id websearch-bench@v1 --rerun -- /home/hadoop/cli-web-agent-ts/run-agent.sh
+cd ~ && harness-bench run --data-id final2024-bench@v1 --rerun -- /home/hadoop/cli-web-agent-ts/run-agent.sh
 ```
 
 > 设备绑定的是机器指纹，不是目录：同一台虚拟机换文件夹不需要重新 `login` 或换机。

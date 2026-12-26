@@ -1,5 +1,4 @@
 node_modules/
-dist/
 .env
 .env.local
 *.log
@@ -9,5 +8,8 @@ coverage/
 *.tsbuildinfo
 .bench-logs/
 .bench-images/
+.bench-search-state.json
+.bench-session.json
+.tmp-test/
 answer.txt
 trace.jsonl

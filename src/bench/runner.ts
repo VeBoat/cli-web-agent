@@ -55,68 +55,50 @@ import {
   type RankedHit,
 } from './helpers.js';
 import { BenchTrace } from './trace.js';
-import { collectSiteAdapterDocs, fetchRemoteImage } from './site-adapters.js';
+import { fetchRemoteImage } from './media.js';
 import { benchDebug, installProxyFetch, resetProxyAgents, setProxyHostWhitelist } from './proxy.js';
 
 export const BENCH_VERSION = 'bench-1';
 
 const FALLBACK_ANSWER = '未能在限定时间内找到可靠答案。';
-// 中文检索用 头条 + 百度 + 360：实测这台虚拟机上 Bing 对中文长查询/英文技术查询会退化成只匹配首个词，
-// 百度桌面/移动 UA 频繁弹「安全验证」，360 大量空页；头条搜索（so.toutiao.com）200 稳定且摘要完整，
-// 对新闻/官网/微博镜像/知乎/数据站命中最好，作为首选引擎；百度/360 作为补充（带限速+熔断）。
+// 检索后端组合：中文优先使用稳定的搜索源，其余引擎作为补充并做限速与熔断，
+// 这样某个引擎失效/反爬时不会阻塞整体检索。
 const BENCH_PROVIDERS = ['toutiao', 'baidu', 'so360'];
 
-const PLAN_SYSTEM = `你是联网检索规划助手。请根据用户问题生成 6~8 条互补的搜索查询，只输出 JSON 字符串数组。
+const PLAN_SYSTEM = `你是联网检索规划助手。请根据用户问题生成 4~8 条互补的搜索查询，只输出 JSON 字符串数组。
 要求：
-1. 查询要短：每条 2~4 个词、尽量不超过 20 个字；不要用整句问句，不要把题面里的指令词（请、简短回答、附来源等）带进查询。
-2. 覆盖问题里的每一个要素（年份、编号、人名、机构名、产品名、指标名等），必要时拆成多条查询。
-3. 生僻人名、专有名词、作品名要加英文双引号做精确短语检索（如 "专名" + 主题词），否则搜索引擎容易把生僻字吞掉。
-4. 至少给 2 条不同角度的改写查询：换书面语、中文术语补英文对应表达，或搜答案载体（公告/年报/PDF/主页/百科/官方站点）。网络流行语/观点/梗类问题补上「理论」「出处」「谁提出」「原话」「作者」等词，并搜采访/报道。
-5. 题面点名了具体社区（知乎/微博/B站/小红书/豆瓣/GitHub 等），加 1 条 site:域名 限定查询；涉及公告/财报/PDF，加 1 条官方披露站点（如交易所披露易、监管机构、公司官网）的 site: 查询。
-6. 题面信息来自图片/OCR 线索（数出的数字、图中文字），把线索里得到的词/数字直接用于查询。
-7. 只输出 JSON 数组，例如 ["查询一","查询二"]，不要解释、不要 Markdown 代码块。`;
+1. 每条查询短而具体（2~5 个关键词），不要把整句问句或题面指令带进查询。
+2. 覆盖题面里的每个要素：主体、年份/时间、编号、指标、作品名等；多要素问题拆成多条查询。
+3. 生僻专名、作品名用英文双引号做精确短语检索；必要时补充英文别名或译名。
+4. 至少给 2 条不同角度的改写：换同义表达，或搜索承载答案的页面类型（官网/公告/PDF/论文/百科/数据库）。
+5. 题面点名具体平台或站点时，加 1 条 \`site:域名\` 限定查询；涉及报告、公告、标准时加 1 条 \`filetype:pdf\` 或官网限定查询。
+6. 图片/OCR 给出的数字或文字线索直接用于检索。
+7. 只输出 JSON 数组，例如 ["查询一","查询二"]，不要 Markdown 代码块或解释。`;
 
-const ANSWER_SYSTEM = `你是严谨的答题助手。请根据【检索材料】回答【问题】，直接给出最终答案。
+const ANSWER_SYSTEM = `你是严谨的检索问答助手。请根据【检索材料】回答【问题】，直接给出最终答案。
 
-必须遵守：
-1. 第一行直接写最终答案，只写答案本身：不要推理过程、不要「根据材料」之类的话、不要 Markdown 标题/加粗/列表/引号。
-2. 简短并按题型排版（1~3 行）：
-   - 多要素一句话（题面一次问年份、编号、名称等多个要素）：按题目顺序用「；」分隔，句末加「。」。逐项按题面用词写全要素：年份要素写成「YYYY年」（必须带「年」，不要只写裸数字）；题面问「××编号」这类要素时保留题面里的名称前缀并与数字连写，不要只写裸数字；作品/书名写完整全称并加书名号，不要只写简称；不要给年份加「列入年份」「年份」这类额外标签。占位示意：<年份>年；<名称><编号>；《<完整书名>》。
-   - 成对/分组对应关系（题面给出两组或以上对象、要求分别对应）：每组单独一行，行内用「：」连接对象与值，行末不加句号；不要把多组用「；」并成一行，不要省略对象标识。占位示意：<对象1>：<值1>（换行）<对象2>：<值2>。
-   - 纯数字/日期/计数题：只输出数字/日期本身，不带「个/条/问题」等单位，不带标点或说明。
-   - 金额题：按题面要求币种换算并加千分位，用题面提问所用的币种写法输出（题面问「多少美元」就写「<金额> 美元」，不要写 US$/USD/$ 之类符号），只输出金额，不要括注原表数字、不要写「约」。
-   - 不要加「答案：」「结论：」这类整体前缀，不写推理过程和多余解释。
-3. 数字、日期、编号、字母词、符号、书名、专有名词必须与材料原文一致，注意大小写和符号写法；书名写完整全称；照抄数字、不取约数、不加「约/左右/多」。材料表格的单位与题面要求的单位不同时（如千、百万等数量级差异），按题面单位换算后作答。
-4. 严格服从题目格式要求：题面说「只返回 YYYY-MM-DD」就只输出日期；说「只返回一个数字/整数」就只输出数字；说「简短回答」就不要展开。
-5. 来源：题面要求或允许附来源（如「并附来源链接」「可附来源链接」）时，在答案下一行单独写「来源：<材料/搜索结果中出现过的真实 URL>」，优先官方项目页/公告页等具体页面（路径里带编号等的深层页），不要用官网首页；没有出现过就省略。题面要求「只返回…」或完全不提来源时不要附来源。绝不编造 URL。
-6. 材料里没有直接写出的信息，先看材料中的数字/链接/摘要能否推出；仍然无法确定时，结合可靠常识给出最可能的直接答案，不要输出「未查到」「无法确认」「无法确定」「不确定」「材料未包含」，更不要用「未披露」「未单独披露」「未公布」「未提及」来回避数值题（问「是多少/多少」就必须给出具体数值，即使只有相近科目或上一年数字也按最可能的口径作答），也不要写「（未核实）」。
-7. 如果材料中有多个候选或互相矛盾，选择与问题最吻合、来源最权威的（优先官方页面/官方公告 PDF，其次权威媒体）。
-8. 图片/OCR 文本是题面自带的原始线索：如果其中直接写出了题目所问的数字、名字或字段，以图片内容为准，不要让搜索结果里的过期数字覆盖它；反之，图片没有该信息时再去检索材料里找最新/最权威的。
-9. 问人物学历/身份时按材料原词或通行完整表述作答，保留材料里体现的「在读/毕业」等状态，不要只写层次缩写。材料称其「大一学生」「大学生」「本科生」时，学历答「本科」或「本科在读」；材料没有写研究生/博士，就不要答「博士研究生」「硕士」。
-10. 问「最早提出者/创始人/作者」的身份或学历时，答案必须归属于提出者本人：同一篇文章里的其他受访者、举例者、网友（如「某在读博士生」）的身份不能当成提出者的学历；材料完全没提到提出者身份时，按第 6 条给出最可能的直接答案，不要张冠李戴。
-11. 问某篇论文/成果的第一作者时，必须依据材料原文中明确写有「第一作者」并与题面论文标题/主题对应的句子作答；成果汇总表、其他论文的作者、合作者或导师姓名不能当成该论文第一作者。若多篇论文分别问第一作者，逐篇按对应原文句子作答。
-12. 问财报/公告里的某个具体科目或指标时，必须用材料表格中该科目所在行的数值，并核对表头单位（千美元/百万美元等）再按题面单位换算；不能用摘要或新闻里的营收、总收入、亏损总额等相近数字替代，也不要在没看到该科目数值时凭印象编造。官方公告/财报 PDF（【材料】里带 PDF 链接的）优先于新闻转述；材料同时有官方 PDF 和媒体报道且数字不一致时，以官方 PDF 表格为准。
-13. 古籍/作品/文件的书名带间隔号（如《汉书·艺文志》）时，必须写完整全称，不能省略间隔号前的部分只写后半段简称；材料里有全称就以材料全称为准。`;
+要求：
+1. 第一行直接写最终答案：不要推理过程、不要「根据材料」之类的话、不要 Markdown 标题/加粗/列表/引号，不要加「答案：」「结论：」等前缀。
+2. 严格遵守题面格式：题面要求「只返回日期/数字/整数」时只输出对应字面量；要求简短就不要展开。多要素问题按题面顺序用「；」连接、句末加「。」；成对/分组关系每组单独一行，用「：」连接对象与值；金额按题面币种与单位换算后输出，采用题面要求的写法。
+3. 数字、日期、编号、专有名词、大小写和符号必须与材料原文一致；照抄数字，不取约数，不加「约/左右」，年份等要素按题面写法保留完整形式。
+4. 材料中的表格、指标、公告或 PDF 内容优先采信官方/一手来源；取表格指标时核对对应行与表头单位，不要用摘要里的相近指标替代。多个来源矛盾时，选择与问题最吻合且来源最权威的。
+5. 图片/OCR 文本是题面的原始线索：若其中直接包含所问字段，以图片为准；否则从检索材料中取最新、最权威的信息。
+6. 若材料未直接写出答案，结合材料中的证据做合理推断并给出最可能的直接答案；不要输出「未查到」「无法确定」「未披露」之类回避语，也不要输出「（未核实）」。
+7. 仅当题面要求或允许附来源时，在答案下一行单独写「来源：<材料中出现过的真实 URL>」，优先官方/具体深层页面；不得编造 URL。`;
 
 const REFINE_SYSTEM = `你是审校编辑。请对照【检索材料】核对【草稿答案】，只输出修订后的最终答案。
-检查点：
-- 逐项核对题面要求的所有要素是否齐全、顺序是否一致（用「；」衔接，不要漏项）；多要素句末加「。」；年份要素写成「YYYY年」；题面问「××编号」时保留名称前缀并与数字连写，不要只写裸数字；不要给年份加额外标签；
-- 题面问成对/分组信息时，每组单独一行、保留各自的对象标识与对应值，组内用「：」，行末不加句号，不能合并成一行或省略标识；
-- 核对数字、日期、编号、字母词、符号、书名是否与材料一致（注意大小写与写法）；书名写完整全称，不要缩成简称；带间隔号的古籍/作品名（如《汉书·艺文志》）不得省略「·」前的部分；
-- 核对单位换算：题面要求的单位与材料表格单位不同时按题面换算，不要括注原表数字、不要写「约」；金额题只输出金额并用题面币种写法（问「多少美元」写「… 美元」，不要用 US$/$ 符号）；
-- 图片/OCR 里直接出现的字段以图片为准，不要被搜索结果里的旧数字改掉；
-- 保留题面要素名称和对应关系，删掉「答案：」「结论：」这类整体前缀与不必要的解释，保持简短；
-- 题面允许附来源时用单独一行「来源：<URL>」，优先官方项目页/公告页等具体深层页面，不要用官网首页；严格格式题（只返回…）不要来源；
-- 绝对不要输出「材料未包含」「无法核实」「无法确定」之类的话，数值题也不要写「未披露」「未单独披露」「未公布」「未提及」，给出最可能的直接具体答案；
-- 人物学历/身份题要核对归属：只采用材料中明确指向题面主体（提出者/创始人/作者）的表述，不要把同文其他受访者/举例者的学历安到主体上；材料说「大一学生/大学生/本科生」就写本科/本科在读，没有研究生/博士依据不要写博士研究生；
-- 论文/成果第一作者题要逐句核对：只采用明确写有「第一作者」且对应题面论文题目/主题的原文作者，不要用成果汇总表或其他论文的作者姓名；
-- 财报/公告的科目数值题：核对草稿是否取自表格中对应科目行并已按表头单位换算；若草稿用了营收/总收入等其它数字或没有表格依据，改回材料表格里的对应数值；材料里官方公告/财报 PDF 与新闻转述数字不一致时，以官方 PDF 表格为准。
-- 不要输出「无需修改」或解释，直接输出最终答案。`;
+检查要点：
+- 题面要求的全部要素是否齐全、顺序是否正确、格式是否严格遵守（多要素用「；」、成对关系分行、严格格式题只留字面量）；
+- 数字、日期、编号、名称、单位、币种、大小写是否与材料原文一致；表格指标是否取对应行并按表头单位换算；是否误用了相近指标；
+- 是否优先采用了官方/一手来源（官方公告、PDF、官网）而非二手转述；多来源矛盾时是否选择了最权威、最匹配的；
+- 图片/OCR 直接给出的字段是否以图片为准；
+- 删除「答案：」等前缀、解释和无关内容；仅在题面要求时保留一行真实来源 URL；
+- 不要输出「无需修改」「无需改动」之类的话或解释，直接输出最终答案。`;
 
 const FOLLOWUP_SYSTEM = `你是联网检索规划助手。根据【问题】和【已得到的搜索结果标题/摘要】，生成 3~4 条新的搜索查询，用来补齐仍然缺失的信息。
 要求：
-1. 不要重复已经搜过的查询；如果结果跑偏，换更具体或更权威的检索词（加引号搜原话、换英文、加 site: 限定官网/公告站）。
-2. 针对缺失的要素生成查询（例如缺数字就搜「指标 + 公告/报告/PDF」，缺人物就搜「姓名 + 学历/简介/采访」）。
+1. 不要重复已搜过的查询；结果跑偏时换更具体或更权威的检索词（精确短语、英文、site:限定官网/公告/数据库）。
+2. 针对缺失要素生成查询（例如缺数值就搜「指标 + 公告/报告/PDF」，缺人物信息就搜「姓名 + 简介/采访」）。
 3. 只输出 JSON 字符串数组，不要解释、不要 Markdown 代码块。`;
 
 // ───────────────────────────── 参数 / 时间 ─────────────────────────────
@@ -583,13 +565,12 @@ function runTesseract(file: string, log: (line: string) => void, state: { checke
   return '';
 }
 
-async function describeImage(baseUrl: string, apiKey: string, model: string, asset: ImageAsset, promptOverride?: string): Promise<string> {
+async function describeImage(baseUrl: string, apiKey: string, model: string, asset: ImageAsset): Promise<string> {
   if (!asset.file) return '';
   const buffer = fs.readFileSync(asset.file);
   const mime = asset.mime || 'image/png';
   const dataUrl = `data:${mime};base64,${buffer.toString('base64')}`;
-  const prompt = (promptOverride || '').trim()
-    || '请完成两件事：\n1. 准确读出图片里的所有文字（保留原有顺序和换行）；若是表格、榜单、折线图或柱状图，逐行列出其中的人名/昵称、类别、图例、坐标轴刻度与数值读数；\n2. 如果图中有多个同类物体（例如骰子、小球、图标等），逐一清点并给出总数，输出一行「数量=N」（没有可清点物体就写「数量=」）。\n只输出这些内容，不要解释。';
+  const prompt = '请完成两件事：\n1. 准确读出图片里的所有文字（保留原有顺序和换行）；若是表格、榜单、折线图或柱状图，逐行列出其中的人名/昵称、类别、图例、坐标轴刻度与数值读数；\n2. 如果图中有多个同类物体，逐一清点并给出总数，输出一行「数量=N」（没有可清点物体就写「数量=」）。\n只输出这些内容，不要解释。';
   // 平台默认模型是推理模型：max_tokens 过小（如 1200/4000/8000）时 reasoning 可能吃光预算导致 content 为空，给足 10000。
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
@@ -624,7 +605,7 @@ async function describeImage(baseUrl: string, apiKey: string, model: string, ass
   const visionText = String(json?.choices?.[0]?.message?.content ?? '').trim();
   traceLlmWire({
     kind: 'vision',
-    request: { model, images: 1, text: promptOverride ? '站点适配器图表/榜单读图提示（按题面要素生成）' : '通用读图提示（不含题面/答案）' },
+    request: { model, images: 1, text: '通用读图提示（不含题面/答案）' },
     status: response.status,
     response: { textChars: visionText.length, text: visionText.slice(0, 200) },
   });
@@ -690,23 +671,20 @@ async function prepareImageNotes(
   await Promise.all(assets.map(async (asset) => {
     if (asset.file || !dirReady) return;
     try {
-      const response = await fetch(asset.url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
-          Accept: 'image/*,*/*;q=0.8',
-        },
-        signal: AbortSignal.timeout(6000),
+      // fetch 失败/超时（如图床连接不稳定）时由 fetchRemoteImage 自动用系统 curl 兜底
+      const buffer = await fetchRemoteImage(asset.url, {
+        ua: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+        timeoutMs: 15_000,
       });
-      if (!response.ok) {
-        ctx.log(`[bench] 图片 ${asset.index} 下载失败：HTTP ${response.status}`);
+      if (!buffer) {
+        ctx.log(`[bench] 图片 ${asset.index} 下载失败`);
         return;
       }
-      const buffer = Buffer.from(await response.arrayBuffer());
-      if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+      if (buffer.length > 12 * 1024 * 1024) {
         ctx.log(`[bench] 图片 ${asset.index} 大小异常（${buffer.length} 字节）`);
         return;
       }
-      const mime = (response.headers.get('content-type') ?? '').split(';')[0].trim() || guessMime(buffer, asset.name);
+      const mime = guessMime(buffer, asset.name);
       const ext = mime.includes('jpeg') ? '.jpg' : mime.includes('png') ? '.png' : mime.includes('webp') ? '.webp' : mime.includes('gif') ? '.gif' : path.extname(asset.name) || '.img';
       const file = path.join(dir, `image-${asset.index}${ext}`);
       fs.writeFileSync(file, buffer);
@@ -814,45 +792,6 @@ async function followupQueries(
     log(`[bench] 补充查询规划失败：${errText(error)}`);
     return [];
   }
-}
-
-/** 题面/图片线索直接能确定的权威 URL（例如「用数出的数作为 RFC 编号」→ 直接抓 rfc-editor）。 */
-function directCandidates(question: string, imageText: string): RankedHit[] {
-  const out: RankedHit[] = [];
-  const seen = new Set<string>();
-  const push = (url: string, title: string) => {
-    if (seen.has(url)) return;
-    seen.add(url);
-    let domain = '';
-    try {
-      domain = new URL(url).hostname.toLowerCase();
-    } catch {
-      // ignore
-    }
-    out.push({ title, url, snippet: '根据题面与图片线索直接定位的候选文档', domain, score: 1000, queries: 1, engines: ['direct'] });
-  };
-  if (/RFC/i.test(question)) {
-    const nums = new Set<string>();
-    const add = (value: string | undefined) => {
-      const n = Number(value);
-      if (Number.isInteger(n) && n >= 1 && n <= 99999) nums.add(String(n));
-    };
-    for (const m of imageText.matchAll(/数量\s*[=：:]\s*(\d+)/g)) add(m[1]);
-    for (const m of imageText.matchAll(/(\d{1,5})\s*(?:个|枚|颗)?\s*骰子/g)) add(m[1]);
-    for (const m of imageText.matchAll(/骰子[^\d]{0,16}(\d{1,5})/g)) add(m[1]);
-    for (const m of imageText.matchAll(/(?:共|合计|总数)[^\d]{0,8}(\d{1,5})/g)) add(m[1]);
-    if (nums.size === 0) {
-      // 视觉/OCR 没给明确格式时，退而取图中文本里出现的 2~4 位独立数字
-      for (const m of imageText.matchAll(/\b(\d{2,4})\b/g)) {
-        if (nums.size >= 3) break;
-        add(m[1]);
-      }
-    }
-    for (const n of [...nums].slice(0, 4)) {
-      push(`https://www.rfc-editor.org/rfc/rfc${n}.txt`, `RFC ${n} 原文`);
-    }
-  }
-  return out;
 }
 
 function statsLine(stats: SearchOutcome['stats']): string {
@@ -1026,399 +965,6 @@ async function runFetchPhase(
   } finally {
     clearTimeout(phaseTimer);
   }
-}
-
-// ───────────────────────────── 官方公告 / 财报 PDF 自动发现 ─────────────────────────────
-
-const FINANCE_QUESTION_RE = /(中期业绩|年度业绩|季度业绩|年报|半年报|中报|财报|财务报告|业绩公告|年度报告|中期报告|上市开支|研发开支|营业收入|营收|净利润|净亏损|毛利|股息|interim\s+results?|annual\s+report|financial\s+results|earnings|listing\s+expenses?|revenue|net\s+(?:loss|profit)|dividend)/i;
-const NOISE_HOST_RE = /(baidu|baike|zhihu|weibo|xiaohongshu|douyin|bilibili|sogou|so\.com|bing|google|toutiao|qq\.com|163\.com|sina|sohu|eastmoney|xueqiu|10jqka|zqrb|stockstar|futunn|investing\.com|reuters|bloomberg|wikipedia|youtube|facebook|twitter|linkedin|crunchbase|tianyancha|qcc\.com|aiqicha|36kr|huxiu|thepaper|guancha|stcn|cls\.cn|yicai|jiemian|nbd|cnstock|hexun|jrj|github|npmjs)/i;
-
-function stripHtmlLite(html: string): string {
-  return String(html ?? '')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&[a-z#0-9]+;/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function extractAnchors(html: string, baseUrl: string): Array<{ url: string; text: string }> {
-  const out: Array<{ url: string; text: string }> = [];
-  const re = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html)) !== null) {
-    const raw = m[1].replace(/&amp;/g, '&').trim();
-    if (!raw || /^(?:#|javascript:|mailto:|tel:)/i.test(raw)) continue;
-    try {
-      const url = new URL(raw, baseUrl).toString();
-      if (!/^https?:\/\//i.test(url)) continue;
-      out.push({ url, text: stripHtmlLite(m[2]).slice(0, 140) });
-    } catch {
-      // ignore malformed links
-    }
-  }
-  return out;
-}
-
-function scorePdfLink(url: string, context: string, question: string): number {
-  const text = `${url} ${context}`.toLowerCase();
-  let score = 1;
-  if (/interim|中期|半年/.test(text)) score += 6;
-  if (/results|业绩|announcement|公告/.test(text)) score += 3;
-  if (/2026|2025/.test(text)) score += 2;
-  if (/listing\s+expense|上市开支|financial|财务|营业收入|revenue|net\s+(?:loss|profit)/.test(text)) score += 2;
-  if (/annual|年报|年度业绩|全年/.test(text) && /interim|中期|半年/.test(question)) score -= 5;
-  if (/quarter|季度|q[1-4]\b/.test(text) && /interim|中期|半年/.test(question)) score -= 2;
-  // 研报/白皮书/ESG/政策报告常与财报 PDF 同名混在同页，压低分数
-  if (/research|研究报告|研报|白皮书|whitepaper|esg|sustainability|voice\s+clon|policy|政策/.test(text)) score -= 6;
-  if (!/interim|中期|业绩|results|announcement|公告|financial|财务/.test(text)) score -= 4;
-  return score;
-}
-
-/** 官方 PDF 内容与题面的相关度：用来在多个候选 PDF 里挑出真正含目标指标的那份公告。 */
-function pdfRelevance(text: string, question: string): number {
-  const lower = text.toLowerCase();
-  let score = 0;
-  for (const m of question.toLowerCase().matchAll(/[a-z][a-z0-9-]{2,}/g)) {
-    if (lower.includes(m[0])) score += 2;
-  }
-  const pairs: Array<[RegExp, RegExp]> = [
-    [/上市开支/, /listing\s+expense/],
-    [/中期业绩|中期报告/, /interim\s+(?:results|report|financial)/],
-    [/年度业绩|年报/, /annual\s+results|annual\s+report/],
-    [/营业收入|营收|收入/, /revenue/],
-    [/研发开支|研发费用/, /research\s+and\s+development/],
-    [/净利润|净亏损|亏损/, /(?:net\s+)?(?:loss|profit)/],
-    [/毛利/, /gross\s+profit/],
-    [/股息|分红/, /dividend/],
-    [/经调整/, /adjusted/],
-    [/上市开支|上市费用/, /listing\s+expense/],
-  ];
-  for (const [zh, en] of pairs) {
-    if (zh.test(question)) {
-      if (en.test(lower)) score += 10;
-      else score -= 2;
-    }
-  }
-  return score;
-}
-
-/** 知乎主页常被反爬 403：额外尝试公开的 members 接口，拿到 answer_count 等字段就生成高优先级材料。 */
-async function fetchZhihuProfileDocs(ranked: RankedHit[], log: (line: string) => void, question = ''): Promise<EvidenceDoc[]> {
-  const ids: string[] = [];
-  const addId = (raw: string): void => {
-    let id = raw;
-    try {
-      id = decodeURIComponent(raw);
-    } catch {
-      // keep raw
-    }
-    if (id && !ids.includes(id)) ids.push(id);
-  };
-  for (const source of [question, ...ranked.slice(0, 30).map((hit) => hit.url)]) {
-    const m = /zhihu\.com\/people\/([A-Za-z0-9_%-]+)/i.exec(source);
-    if (m) addId(m[1]);
-    if (ids.length >= 2) break;
-  }
-  if (ids.length === 0) {
-    log('[bench] 知乎主页接口跳过：检索结果里没有 /people/ 主页链接');
-    benchDebug('zhihu.api skip: no profile url');
-  }
-  const docs: EvidenceDoc[] = [];
-  for (const id of ids) {
-    const api = `https://www.zhihu.com/api/v4/members/${encodeURIComponent(id)}?include=answer_count`;
-    try {
-      // 实测：这个匿名接口对桌面 Chrome UA 返回 403 need_login，用 iPhone Safari UA 才返回 200；
-      // 也不要带 Accept/Referer/X-Requested-With 之类的头。
-      const uas = [
-        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36',
-      ];
-      let res: Response | null = null;
-      for (let round = 0; round < 2 && !res; round++) {
-        for (const ua of uas) {
-          const attempt = await fetch(api, {
-            headers: { 'User-Agent': ua },
-            signal: AbortSignal.timeout(5000),
-          });
-          if (attempt.ok) {
-            res = attempt;
-            break;
-          }
-          log(`[bench] 知乎主页接口 ${attempt.status}（${id}）`);
-          benchDebug(`zhihu.api status=${attempt.status} id=${id} round=${round + 1}`);
-        }
-        if (!res) await new Promise((resolve) => setTimeout(resolve, 400));
-      }
-      if (!res) continue;
-      const data: any = await res.json();
-      const count = data?.answer_count ?? data?.data?.answer_count ?? data?.people?.answer_count;
-      if (count === undefined || count === null || !Number.isFinite(Number(count))) continue;
-      const name = String(data?.name ?? data?.data?.name ?? id);
-      log(`[bench] 知乎主页接口命中：${name} answer_count=${count}`);
-      benchDebug(`zhihu.api hit=${name} answer_count=${count}`);
-      docs.push({
-        url: `https://www.zhihu.com/people/${id}`,
-        title: `${name} - 知乎主页（answer_count 字段）`,
-        text: `知乎用户「${name}」的主页（https://www.zhihu.com/people/${id}）当前回答数 answer_count = ${count}。`,
-        source: 'zhihu-profile',
-      });
-    } catch (error) {
-      // 被反爬拦截或超时就继续用搜索材料
-      log(`[bench] 知乎主页接口异常（${id}）：${errText(error).slice(0, 100)}`);
-      benchDebug(`zhihu.api failed id=${id}: ${errText(error).slice(0, 160)}`);
-    }
-  }
-  return docs;
-}
-
-/**
- * 面向「中期业绩 / 年报 / 上市开支」类问题：从搜索结果里找到公司官网，沿
- * 官网 → Investor Relations → Corporate Filings / Quarterly Results 的公开链接
- * 自动定位官方公告 PDF 并解析正文。很多财报数字只出现在官方 PDF 里，普通搜索摘要拿不到。
- */
-async function discoverOfficialDocs(
-  ranked: RankedHit[],
-  question: string,
-  env: Env,
-  clock: Clock,
-  log: (line: string) => void,
-): Promise<EvidenceDoc[]> {
-  if (!FINANCE_QUESTION_RE.test(question) || clock.leftSec() < 45) return [];
-  const deadline = Date.now() + Math.min(40_000, Math.max(12_000, Math.floor(clock.leftMs * 0.35)));
-
-  const tokens = new Set<string>();
-  for (const item of queryKeywords(question)) {
-    const token = item.toLowerCase();
-    if (token.length >= 3 && /[a-z0-9]/.test(token)) tokens.add(token);
-  }
-  for (const m of question.toLowerCase().matchAll(/[a-z][a-z0-9-]{2,}/g)) tokens.add(m[0]);
-  // 实体词：优先拉丁/数字字母名（如 minimax），题面纯中文时从关键词里剥离财务词后取公司名
-  const entities: string[] = [...tokens].filter((token) => /[a-z]/.test(token) && !/^\d+$/.test(token));
-  const financeWordRe = /(中期业绩|年度业绩|季度业绩|业绩公告|中期报告|年度报告|财务报告|业绩|年报|半年报|中报|财报|公告|上市开支|研发开支|营业收入|营收|净利润|净亏损|毛利|股息|分红|多少|美元|港元|人民币|千美元|百万美元|元)/g;
-  let cnEntity = '';
-  if (entities.length === 0) {
-    const cleaned = queryKeywords(question).join(' ').replace(financeWordRe, ' ').replace(/\d{4}\s*年?/g, ' ').trim();
-    const m = cleaned.match(/[\u4e00-\u9fff]{2,12}/);
-    if (m) cnEntity = m[0];
-  }
-  if (tokens.size === 0 && !cnEntity) return [];
-
-  const directPdfMap = new Map<string, { url: string; score: number; context: string }>();
-  const registerPdf = (url: string, context: string): void => {
-    if (!/^https?:\/\//i.test(url) || !/\.pdf(?:\?|$)/i.test(url)) return;
-    const score = scorePdfLink(url, context, question);
-    const prev = directPdfMap.get(url);
-    if (!prev || score > prev.score) directPdfMap.set(url, { url, score, context: context.slice(0, 120) });
-  };
-
-  // 1) 找官网域名：优先「域名本身含题面实体名」的站点，其次标题命中；排除媒体/社区/百科站
-  const originScores = new Map<string, number>();
-  const harvestHit = (url: string, title: string, snippet: string, base = 0): void => {
-    if (!/^https?:\/\//i.test(url)) return;
-    if (/\.pdf(?:\?|$)/i.test(url)) {
-      registerPdf(url, `${title} ${snippet}`);
-      return;
-    }
-    let u: URL;
-    try {
-      u = new URL(url);
-    } catch {
-      return;
-    }
-    const host = u.hostname.toLowerCase().replace(/^www\./, '');
-    if (NOISE_HOST_RE.test(host)) return;
-    let score = base;
-    if ([...tokens].some((token) => host.includes(token))) score += 5;
-    if (entities.some((token) => host.includes(token))) score += 5;
-    if ([...tokens].some((token) => title.toLowerCase().includes(token))) score += 2;
-    if (cnEntity && (host.includes(cnEntity) || title.includes(cnEntity))) score += 2;
-    if (u.pathname === '/' || u.pathname.length <= 2) score += 1;
-    if (/investor|relations|corporate|filings|公告|业绩/.test(`${host}${u.pathname}${title}`)) score += 3;
-    if (/^(?:platform|docs?|support|status|help|blog|news|api|developers?|app)\./i.test(host)) score -= 3;
-    if (score <= 0) return;
-    const origin = `${u.protocol}//${u.hostname}`;
-    originScores.set(origin, Math.max(originScores.get(origin) ?? 0, score));
-  };
-  for (const hit of ranked.slice(0, 30)) harvestHit(hit.url, hit.title, hit.snippet);
-
-  // 首轮结果里既没有官网也没有 PDF 时，做一次财报/公告定向检索（filetype:pdf / 投资者关系），
-  // 避免搜索结果排偏时官方公告 PDF 完全没机会进入候选。
-  if (directPdfMap.size === 0 || originScores.size === 0) {
-    const yearMatch = question.match(/(?:19|20)\d{2}/);
-    const year = yearMatch ? yearMatch[0] : '';
-    const periodWord = /中期|半年|interim/i.test(question)
-      ? '中期业绩'
-      : /年度|年报|annual/i.test(question)
-        ? '年度业绩'
-        : /季度|quarter/i.test(question)
-          ? '季度业绩'
-          : '业绩';
-    const tq: string[] = [];
-    if (entities.length > 0) {
-      const entity = entities[0];
-      tq.push(`${entity} ${year} ${periodWord} filetype:pdf`.replace(/\s+/g, ' ').trim());
-      tq.push(`${entity} ${periodWord} pdf`.replace(/\s+/g, ' ').trim());
-      if (/中期|半年|interim/i.test(question)) tq.push(`${entity} interim results ${year} pdf`.replace(/\s+/g, ' ').trim());
-      tq.push(`${entity} investor relations`);
-    } else if (cnEntity) {
-      tq.push(`${cnEntity} ${periodWord} 公告 filetype:pdf`.replace(/\s+/g, ' ').trim());
-      tq.push(`${cnEntity} ${periodWord} pdf`.replace(/\s+/g, ' ').trim());
-      tq.push(`${cnEntity} 官网 投资者关系`);
-    }
-    if (tq.length > 0) {
-      try {
-        log(`[bench] 官方文档定向检索：${tq.slice(0, 4).join(' | ')}`);
-        const outcomes = await runSearchPhase(tq.slice(0, 4), env, clock, log, 9000);
-        for (const outcome of outcomes) {
-          for (const hit of outcome.hits) {
-            harvestHit(String(hit.url ?? ''), String(hit.title ?? ''), String(hit.snippet ?? ''), 2);
-          }
-        }
-        log(`[bench] 官方文档定向检索结果：官网候选 ${originScores.size} 个，PDF 候选 ${directPdfMap.size} 个`);
-      } catch {
-        // 定向检索失败不影响后续
-      }
-    }
-  }
-
-  const origins = [...originScores.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 2)
-    .map(([origin]) => origin);
-  if (origins.length === 0 && directPdfMap.size === 0) return [];
-  if (origins.length > 0) log(`[bench] 官方文档探测：${origins.join(' , ')}`);
-
-  const fetcher = new Fetcher({
-    timeoutMs: 10_000,
-    maxBytes: 12 * 1024 * 1024,
-    jinaFallback: env.bool('BENCH_JINA', false),
-    firecrawlApiKey: env.bool('BENCH_FIRECRAWL', false) ? env.get('FIRECRAWL_API_KEY') : undefined,
-  });
-
-  const seedQueue: string[] = [];
-  for (const origin of origins) {
-    seedQueue.push(`${origin}/`);
-    try {
-      const host = new URL(origin).hostname.toLowerCase().replace(/^www\./, '');
-      seedQueue.push(`https://ir.${host}/`);
-    } catch {
-      // ignore
-    }
-  }
-  const visited = new Set<string>();
-  const pages: Array<{ url: string; html: string }> = [];
-  const linkCandidates: Array<{ url: string; text: string; score: number }> = [];
-  const pdfs: Array<{ url: string; score: number; context: string }> = [];
-
-  const parsePage = (pageUrl: string, html: string): void => {
-    for (const anchor of extractAnchors(html, pageUrl)) {
-      if (/\.pdf(?:\?|$)/i.test(anchor.url)) {
-        pdfs.push({ url: anchor.url, score: scorePdfLink(anchor.url, anchor.text, question), context: anchor.text });
-        continue;
-      }
-      let host = '';
-      try {
-        host = new URL(anchor.url).hostname.toLowerCase();
-      } catch {
-        continue;
-      }
-      if (NOISE_HOST_RE.test(host)) continue;
-      const hay = `${anchor.url} ${anchor.text}`.toLowerCase();
-      let score = 0;
-      if (/investor|投资者|relations/.test(hay)) score += 5;
-      if (/corporate-filings|announcements|quarterly|financial|results|interim|中期|业绩|财报|公告|年报/.test(hay)) score += 3;
-      if (/corporate-filings|quarterly-results|announcements-circulars|annual-interim|financial-results|业绩/.test(hay)) score += 3;
-      if (/research|研究报告|研报|esg|sustainability|whitepaper/.test(hay)) score -= 4;
-      if (score > 0) linkCandidates.push({ url: anchor.url, text: anchor.text, score });
-    }
-    // Next.js 等页面会把 PDF 地址放在 __NEXT_DATA__ JSON 里，不在 <a> 中
-    const pdfRe = /https?:\\?\/\\?\/[^"'\s<>\\)]+?\.pdf(?:\?[^"'\s<>\\)]*)?/gi;
-    let m: RegExpExecArray | null;
-    while ((m = pdfRe.exec(html)) !== null) {
-      const raw = m[0].replace(/\\\//g, '/');
-      if (!/^https?:\/\//i.test(raw)) continue;
-      const context = stripHtmlLite(html.slice(Math.max(0, m.index - 500), m.index + m[0].length + 500)).slice(0, 400);
-      pdfs.push({ url: raw, score: scorePdfLink(raw, context, question), context });
-    }
-  };
-
-  const fetchPage = async (url: string): Promise<void> => {
-    if (visited.has(url) || Date.now() >= deadline) return;
-    visited.add(url);
-    try {
-      const timeoutMs = Math.max(2500, Math.min(12_000, deadline - Date.now()));
-      const res = await requestText(url, { timeoutMs, headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' } });
-      if (!res.ok || res.text.length < 200) return;
-      const finalUrl = res.url || url;
-      pages.push({ url: finalUrl, html: res.text });
-      parsePage(finalUrl, res.text);
-    } catch {
-      // 单页失败不阻塞
-    }
-  };
-
-  // 2) 先看官网首页与常见 IR 子域
-  for (const url of seedQueue.slice(0, 4)) {
-    if (pages.length >= 4 || Date.now() >= deadline) break;
-    await fetchPage(url);
-  }
-  // 3) 再沿得分最高的 IR / 公告 / 业绩页面深入一层
-  linkCandidates.sort((a, b) => b.score - a.score);
-  const follow: string[] = [];
-  for (const link of linkCandidates) {
-    if (follow.length >= 3) break;
-    if (!visited.has(link.url) && !follow.includes(link.url)) follow.push(link.url);
-  }
-  for (const url of follow) {
-    if (pages.length >= 7 || Date.now() >= deadline) break;
-    await fetchPage(url);
-  }
-
-  // 4) 解析最相关的官方 PDF（优先中期业绩/Interim）：候选来自官网爬取 + 搜索结果里直接出现的 PDF
-  const uniquePdfs = new Map<string, { url: string; score: number; context: string }>();
-  for (const item of [...directPdfMap.values(), ...pdfs]) {
-    const prev = uniquePdfs.get(item.url);
-    if (!prev || item.score > prev.score) uniquePdfs.set(item.url, item);
-  }
-  const topPdfs = [...uniquePdfs.values()].sort((a, b) => b.score - a.score).slice(0, 5);
-  if (topPdfs.length === 0) {
-    log(`[bench] 官方文档探测：访问 ${pages.length} 页，未发现 PDF`);
-    return [];
-  }
-
-  // 下载前 4 个候选并做内容相关度过滤：同页常有研报/白皮书混在财报里，只有正文含目标指标的那份才入池
-  const scored: Array<{ doc: EvidenceDoc; rel: number }> = [];
-  for (const pdf of topPdfs) {
-    if (Date.now() >= deadline) break;
-    try {
-      const timeoutMs = Math.max(2500, Math.min(12_000, deadline - Date.now()));
-      const res = await fetcher.get(pdf.url, { fresh: true, signal: AbortSignal.timeout(timeoutMs) });
-      if (res.error || !res.text || res.text.trim().length < 80) {
-        log(`[bench] 官方 PDF ${pdf.url} 解析失败：${String(res.error || '正文过短').slice(0, 100)}`);
-        continue;
-      }
-      const rel = pdfRelevance(res.text, question);
-      log(`[bench] 官方 PDF 命中：${pdf.url}（${res.text.length} 字，${res.source}，相关度 ${rel}）`);
-      if (rel < 0) continue;
-      scored.push({
-        rel,
-        doc: {
-          url: pdf.url,
-          title: res.title || pdf.context.slice(0, 80) || '官方公告 PDF',
-          text: res.text,
-          source: 'official-pdf',
-        },
-      });
-    } catch (error) {
-      log(`[bench] 官方 PDF 抓取异常：${pdf.url} → ${errText(error).slice(0, 100)}`);
-    }
-  }
-  scored.sort((a, b) => b.rel - a.rel);
-  return scored.slice(0, 2).map((item) => item.doc);
 }
 
 async function answerWithLlm(
@@ -1855,7 +1401,6 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     const outcomes = await runSearchPhase(queries, env, clock, log);
     benchDebug(`phase: search done elapsed=${clock.usedSec().toFixed(1)}s`);
     const totalHits = outcomes.reduce((sum, outcome) => sum + outcome.hits.length, 0);
-    const direct = directCandidates(textual, readableImageText);
     const dedupe = (rows: RankedHit[]): RankedHit[] => {
       const seen = new Set<string>();
       const out: RankedHit[] = [];
@@ -1866,11 +1411,10 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       }
       return out;
     };
-    let ranked = dedupe([...direct, ...rankHits(outcomes, evidenceQuestion)]);
+    let ranked = dedupe(rankHits(outcomes, evidenceQuestion));
     const topPreview = ranked.slice(0, 8).map((hit, index) => `${index + 1}. ${(hit.title || '').slice(0, 60)} | ${hit.url}`).join('\n');
     trace.add('user', `首轮召回 ${totalHits} 条，去重排序后 ${ranked.length} 条${topPreview ? `：\n${topPreview}` : ''}`);
     log(`[bench] 召回 ${totalHits} 条 → 排序后 ${ranked.length} 条${ranked[0] ? `；首位：${ranked[0].title.slice(0, 50)} | ${ranked[0].url}` : ''}（已用 ${clock.usedSec().toFixed(1)}s）`);
-    if (direct.length > 0) log(`[bench] 直接候选：${direct.map((item) => item.url).join(' , ')}`);
     debugInfo.searchStats = Object.fromEntries(outcomes.map((outcome, index) => [
       `q${index + 1}`,
       { query: outcome.query, hits: outcome.hits.length, stats: outcome.stats },
@@ -1912,153 +1456,6 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       addSnippetDocs(ranked, longRun ? 16 : 12);
     }
 
-    // 4.0) 站点适配器：按题面特征识别站点，直接取权威页/公开接口/图片（视觉读图）补全证据
-    if (!preflightLike && clock.leftSec() > 40) {
-      const adapterDeadline = Date.now() + Math.min(70_000, Math.max(8000, clock.leftMs - 30_000));
-      const visionRead = async (imageUrl: string, hint: string): Promise<string> => {
-        if (!currentModel) return '';
-        try {
-          const dir = path.join(cwd, '.bench-images');
-          fs.mkdirSync(dir, { recursive: true });
-          const asset: ImageAsset = { index: 1, url: imageUrl, name: imageName(imageUrl) };
-          const uas = [
-            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          ];
-          // fetch 失败（虚拟机对图站 ETIMEDOUT 等）时 fetchRemoteImage 会自动用系统 curl 兜底。
-          let buffer: Buffer | null = null;
-          for (const ua of uas) {
-            buffer = await fetchRemoteImage(imageUrl, {
-              ua,
-              timeoutMs: 15_000,
-              referer: /sinaimg\.cn/i.test(imageUrl) ? 'https://www.sina.cn/' : undefined,
-            });
-            if (buffer && buffer.length > 0 && buffer.length <= 12 * 1024 * 1024) break;
-            buffer = null;
-          }
-          if (!buffer) {
-            benchDebug(`[bench] 站点图片下载失败：${imageUrl.slice(0, 100)}`);
-            log(`[bench] 站点图片下载失败：${imageUrl.slice(0, 80)}`);
-            return '';
-          }
-          const mime = guessMime(buffer, asset.name);
-          const ext = mime.includes('jpeg') ? '.jpg' : mime.includes('png') ? '.png' : mime.includes('webp') ? '.webp' : '.img';
-          const file = path.join(dir, `site-${Date.now()}-${Math.floor(Math.random() * 1e6)}${ext}`);
-          fs.writeFileSync(file, buffer);
-          asset.file = file;
-          asset.mime = mime;
-          const prompt = `请完成以下读图任务：${hint}\n要求：先逐字读出图中所有可见文字（保留原有顺序/换行），再按上述任务给出结论；只输出读到的内容和结论，不要解释。`;
-          // 视觉模型偶发 40s 超时（推理模型读长榜单时思考过久）：剩余时间充足时重试一次。
-          let desc = '';
-          let lastError = '';
-          for (let attempt = 0; attempt < 2 && !desc; attempt++) {
-            if (attempt > 0 && clock.leftMs < 45_000) break;
-            try {
-              desc = await describeImage(gateway.baseUrl, apiKey, currentModel, asset, prompt);
-              lastError = '';
-            } catch (error) {
-              lastError = errText(error);
-              benchDebug(`[bench] 站点图片视觉读取失败（第 ${attempt + 1} 次）${imageUrl.slice(0, 90)}：${lastError.slice(0, 100)}`);
-            }
-          }
-          if (desc) {
-            benchDebug(`[bench] 站点图片视觉读取 ${imageUrl.slice(0, 90)} → ${desc.length} 字`);
-            log(`[bench] 站点图片视觉读取 ${imageUrl.slice(0, 80)} → ${desc.length} 字`);
-          } else if (lastError) {
-            benchDebug(`[bench] 站点图片视觉读取失败：${imageUrl.slice(0, 80)} ${lastError.slice(0, 100)}`);
-            log(`[bench] 站点图片视觉读取失败：${lastError.slice(0, 100)}`);
-          } else {
-            benchDebug(`[bench] 站点图片视觉读取为空：${imageUrl.slice(0, 90)}`);
-          }
-          return desc;
-        } catch (error) {
-          benchDebug(`[bench] 站点图片视觉读取失败：${errText(error).slice(0, 100)}`);
-          log(`[bench] 站点图片视觉读取失败：${errText(error).slice(0, 100)}`);
-          return '';
-        }
-      };
-      const siteSearch = async (query: string): Promise<RankedHit[]> => {
-        if (clock.leftMs < 9000) return [];
-        try {
-          const outcomes = await withTimeout(
-            runSearchPhase([query], env, clock, log, 8000),
-            10_500,
-            [] as SearchOutcome[],
-          );
-          if (outcomes.length > 0) log(`[bench] 站点补充检索 ${query} → ${outcomes.reduce((sum, item) => sum + item.hits.length, 0)} 条`);
-          const rankedSite = rankHits(outcomes, textual || query);
-          // rankHits 会按题面核心实体过滤掉「标题不含实体、但确实是目标页面」的结果，
-          // 站点适配器（如微博详情页只有月份+互动榜）需要原始命中兜底，这里把未进入排序的原始命中补回末尾。
-          const seenSite = new Set(rankedSite.map((hit) => hit.url));
-          for (const outcome of outcomes) {
-            for (const hit of outcome.hits) {
-              const url = String(hit?.url ?? '').trim();
-              if (!/^https?:\/\//i.test(url) || seenSite.has(url)) continue;
-              seenSite.add(url);
-              let domain = '';
-              try { domain = new URL(url).hostname.replace(/^www\./i, ''); } catch { /* ignore */ }
-              rankedSite.push({
-                title: String(hit.title ?? url),
-                url,
-                snippet: String(hit.snippet ?? ''),
-                domain,
-                score: Number.isFinite(hit.score) ? Number(hit.score) : 0,
-                queries: 1,
-                engines: hit.engines ?? [hit.engine],
-              });
-            }
-          }
-          return rankedSite;
-        } catch {
-          return [];
-        }
-      };
-      benchDebug(`phase: site-adapters start elapsed=${clock.usedSec().toFixed(1)}s`);
-      const siteDocs = await collectSiteAdapterDocs({
-        question: evidenceQuestion,
-        ranked,
-        log: (line) => { log(line); benchDebug(line); },
-        vision: visionRead,
-        search: siteSearch,
-        deadline: adapterDeadline,
-      });
-      benchDebug(`phase: site-adapters done count=${siteDocs.length} elapsed=${clock.usedSec().toFixed(1)}s`);
-      for (const doc of [...siteDocs].reverse()) {
-        const idx = docs.findIndex((item) => item.url === doc.url);
-        if (idx >= 0) docs[idx] = doc;
-        else docs.unshift(doc);
-        seenDocs.add(doc.url);
-      }
-      if (siteDocs.length > 0) log(`[bench] 站点适配器入池 ${siteDocs.length} 条（已用 ${clock.usedSec().toFixed(1)}s）`);
-    }
-
-    // 4.1) 知乎主页类问题：页面被 403 时尝试公开接口拿 answer_count 字段
-    if (!preflightLike && /知乎|zhihu/i.test(`${textual}\n${prompt}`) && clock.leftSec() > 40) {
-      const zhihuDocs = await fetchZhihuProfileDocs(ranked, log, textual);
-      for (const doc of [...zhihuDocs].reverse()) {
-        // 同一个主页 URL 可能已有搜索摘要条目；用接口拿到的 answer_count 覆盖它，而不是跳过。
-        const idx = docs.findIndex((item) => item.url === doc.url);
-        if (idx >= 0) docs[idx] = doc;
-        else docs.unshift(doc);
-        seenDocs.add(doc.url);
-      }
-    }
-
-    // 4.2) 财报/公告类问题：沿公司官网 → IR → 业绩页自动发现官方公告 PDF（摘要拿不到的数字往往在 PDF 里）
-    if (!preflightLike && clock.leftSec() > 45) {
-      benchDebug(`phase: official-docs start elapsed=${clock.usedSec().toFixed(1)}s`);
-      const officialDocs = await discoverOfficialDocs(ranked, textual, env, clock, log);
-      benchDebug(`phase: official-docs done count=${officialDocs.length} elapsed=${clock.usedSec().toFixed(1)}s`);
-      if (officialDocs.length > 0) {
-        for (const doc of [...officialDocs].reverse()) {
-          if (seenDocs.has(doc.url)) continue;
-          docs.unshift(doc);
-          seenDocs.add(doc.url);
-        }
-        log(`[bench] 官方文档入池 ${officialDocs.length} 条（已用 ${clock.usedSec().toFixed(1)}s）`);
-      }
-    }
-
     // 4.5) 二轮补充检索：看首轮标题/摘要后让模型针对缺口改写查询（时间足够才做）
     const followQueries: string[] = [];
     // 首轮材料明显不足（命中少/正文少/没有覆盖题面核心实体）且时间宽裕时才做二轮补充检索；
@@ -2085,7 +1482,7 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
         trace.add('assistant', `补充检索：${JSON.stringify(moreQueries)}`);
         const more = await runSearchPhase(moreQueries, env, clock, log);
         const moreHits = more.reduce((sum, outcome) => sum + outcome.hits.length, 0);
-        ranked = dedupe([...direct, ...rankHits([...outcomes, ...more], evidenceQuestion)]);
+        ranked = dedupe(rankHits([...outcomes, ...more], evidenceQuestion));
         const fresh = ranked.filter((hit) => !triedUrls.has(hit.url));
         if (fresh.length > 0 && fetchEnabled && clock.leftSec() > (longRun ? 30 : 20)) {
           const moreCandidates = pickDiverse(fresh, longRun ? 8 : 5, 2);
@@ -2132,11 +1529,10 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     const rankedDocs = [...scoredDocs].sort((a, b) => b.score - a.score);
     const docLimit = goodDocs.length >= 3 ? 7 : Math.min(6, rankedDocs.length);
     let picked = goodDocs.length >= 3 ? [...goodDocs].sort((a, b) => b.score - a.score).slice(0, docLimit) : rankedDocs.slice(0, docLimit);
-    // 一手材料（官方公告/检索命中的 PDF/站点适配器）必须进入上下文：已做过内容相关性筛选，
-    // 且关键数字/读数只在其中；普通网页分数更高时也不能把它们挤出前 7 篇。
+    // 检索直接命中的 PDF 属于一手材料：其中常含网页摘要没有的表格/细节数据，
+    // 已做过内容相关性筛选后，确保它们不被普通网页挤出上下文。
     for (const item of scoredDocs) {
-      const strong = item.doc.source === 'official-pdf' || /^site-/.test(item.doc.source ?? '')
-        || (item.doc.source === 'pdf' && item.score >= 1.5);
+      const strong = item.doc.source === 'pdf' && item.score >= 1.5;
       if (!strong || picked.some((p) => p.idx === item.idx)) continue;
       if (picked.length < docLimit) {
         picked.push(item);
