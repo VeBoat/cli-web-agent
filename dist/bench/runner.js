@@ -382,6 +382,8 @@ async function probeGateway(rawBase, apiKey, log, opts = {}) {
 }
 let llmInFlight = 0;
 let lastLlmAbortAt = 0;
+let llmCallRecords = [];
+let lastLlmCall = null;
 async function completeOnce(llm, messages, opts) {
     const ms = Math.max(1000, Math.floor(opts.timeoutMs));
     const controller = new AbortController();
@@ -395,20 +397,46 @@ async function completeOnce(llm, messages, opts) {
     }, ms);
     timer.unref?.();
     const startedAt = Date.now();
+    const record = {
+        label: opts.label ?? 'llm',
+        model: String(llm.model ?? ''),
+        timeoutMs: ms,
+        elapsedMs: 0,
+        ok: false,
+        timedOut: false,
+    };
+    const remember = () => {
+        lastLlmCall = record;
+        llmCallRecords.push(record);
+        if (llmCallRecords.length > 40)
+            llmCallRecords = llmCallRecords.slice(-40);
+    };
     llmInFlight += 1;
     try {
-        benchDebug(`llm.complete start timeoutMs=${ms} model=${llm.model ?? '?'}`);
-        const { text } = await llm.complete(messages, {
+        benchDebug(`llm.complete start label=${record.label} timeoutMs=${ms} model=${record.model}`);
+        const result = await llm.complete(messages, {
             temperature: opts.temperature,
             maxTokens: opts.maxTokens,
             signal: controller.signal,
         });
-        benchDebug(`llm.complete ok elapsed=${Date.now() - startedAt}ms chars=${String(text ?? '').length}`);
-        return String(text ?? '').trim();
+        const text = String(result?.text ?? '').trim();
+        record.ok = true;
+        record.chars = text.length;
+        record.finishReason = result?.finishReason ?? null;
+        record.promptTokens = result?.usage?.promptTokens;
+        record.completionTokens = result?.usage?.completionTokens;
+        record.elapsedMs = Date.now() - startedAt;
+        remember();
+        benchDebug(`llm.complete ok label=${record.label} elapsed=${record.elapsedMs}ms chars=${text.length} finish=${record.finishReason ?? '?'} tokens=${record.promptTokens ?? '?'}/${record.completionTokens ?? '?'}`);
+        return text;
     }
     catch (error) {
+        record.elapsedMs = Date.now() - startedAt;
+        record.error = errText(error).slice(0, 200);
+        record.timedOut = controller.signal.aborted || /timeout|timed out|abort/i.test(record.error);
+        remember();
         lastLlmAbortAt = Date.now();
-        benchDebug(`llm.complete failed elapsed=${Date.now() - startedAt}ms: ${errText(error)}`);
+        benchDebug(`llm.complete failed label=${record.label} elapsed=${record.elapsedMs}ms timedOut=${record.timedOut}: ${record.error}`);
         throw error;
     }
     finally {
@@ -496,7 +524,7 @@ async function requestModelToolSearch(llm, question, timeoutMs, log) {
                 log(`[bench] 模型工具调用：${names}（查询 ${queries.length} 条）`);
                 return { called: true, queries };
             }
-            benchDebug(`tool.call empty attempt=${attempt + 1} textLen=${String(result.text ?? '').length} elapsed=${Date.now() - startedAt}ms`);
+            benchDebug(`tool.call empty attempt=${attempt + 1} textLen=${String(result.text ?? '').length} finish=${result.finishReason ?? '?'} tokens=${result.usage?.completionTokens ?? '?'} elapsed=${Date.now() - startedAt}ms`);
         }
         catch (error) {
             benchDebug(`tool.call failed attempt=${attempt + 1} elapsed=${Date.now() - startedAt}ms: ${errText(error)}`);
@@ -752,7 +780,7 @@ async function planQueries(llm, question, timeoutMs, log) {
         const text = await completeOnce(llm, [
             { role: 'system', content: PLAN_SYSTEM },
             { role: 'user', content: `用户问题：\n${question.slice(0, 1500)}` },
-        ], { timeoutMs, temperature: 0.1, maxTokens: 2048 });
+        ], { timeoutMs, temperature: 0.1, maxTokens: 2048, label: 'plan' });
         const match = text.match(/\[[\s\S]*\]/);
         if (!match)
             throw new Error('模型未返回 JSON 数组');
@@ -776,7 +804,7 @@ async function followupQueries(llm, question, hints, timeoutMs, log) {
         const text = await completeOnce(llm, [
             { role: 'system', content: FOLLOWUP_SYSTEM },
             { role: 'user', content: `【问题】\n${question.slice(0, 1500)}\n\n【已得到的搜索结果】\n${hints.slice(0, 4000)}` },
-        ], { timeoutMs, temperature: 0.2, maxTokens: 900 });
+        ], { timeoutMs, temperature: 0.2, maxTokens: 900, label: 'followup' });
         const match = text.match(/\[[\s\S]*\]/);
         if (!match)
             return [];
@@ -995,27 +1023,35 @@ async function runFetchPhase(candidates, env, clock, log, maxPhaseMs) {
         clearTimeout(phaseTimer);
     }
 }
-async function answerWithLlm(llm, question, context, timeoutMs) {
+async function answerWithLlm(llm, question, context, timeoutMs, log, label = 'draft') {
     try {
         const text = await completeOnce(llm, [
             { role: 'system', content: ANSWER_SYSTEM },
             { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n请给出最终答案。` },
-        ], { timeoutMs, temperature: 0.1, maxTokens: 24_000 });
+        ], { timeoutMs, temperature: 0.1, maxTokens: 24_000, label });
+        const rec = lastLlmCall;
+        log?.(`[bench] LLM ${label} 返回 ${((rec?.elapsedMs ?? 0) / 1000).toFixed(1)}s · ${text.length} 字 · finish=${rec?.finishReason ?? '?'} · 用量 ${rec?.promptTokens ?? '?'}/${rec?.completionTokens ?? '?'}`);
         return cleanAnswerText(text);
     }
-    catch {
+    catch (error) {
+        const rec = lastLlmCall;
+        log?.(`[bench] LLM ${label} 失败 ${((rec?.elapsedMs ?? 0) / 1000).toFixed(1)}s${rec?.timedOut ? '（超时）' : ''}：${errText(error).slice(0, 100)}`);
         return '';
     }
 }
-async function refineWithLlm(llm, question, context, draft, timeoutMs) {
+async function refineWithLlm(llm, question, context, draft, timeoutMs, log) {
     try {
         const text = await completeOnce(llm, [
             { role: 'system', content: REFINE_SYSTEM },
             { role: 'user', content: `【问题】\n${question}\n\n【检索材料】\n${context}\n\n【草稿答案】\n${draft}\n\n请只输出审校后的最终答案。` },
-        ], { timeoutMs, temperature: 0, maxTokens: 14_000 });
+        ], { timeoutMs, temperature: 0, maxTokens: 14_000, label: 'refine' });
+        const rec = lastLlmCall;
+        log?.(`[bench] LLM refine 返回 ${((rec?.elapsedMs ?? 0) / 1000).toFixed(1)}s · ${text.length} 字 · finish=${rec?.finishReason ?? '?'} · 用量 ${rec?.promptTokens ?? '?'}/${rec?.completionTokens ?? '?'}`);
         return cleanAnswerText(text);
     }
-    catch {
+    catch (error) {
+        const rec = lastLlmCall;
+        log?.(`[bench] LLM refine 失败 ${((rec?.elapsedMs ?? 0) / 1000).toFixed(1)}s${rec?.timedOut ? '（超时）' : ''}：${errText(error).slice(0, 100)}`);
         return '';
     }
 }
@@ -1152,6 +1188,8 @@ export async function runBench(argv, opts = {}) {
     let currentModel = '';
     let bestAnswer = '';
     const debugInfo = {};
+    llmCallRecords = [];
+    lastLlmCall = null;
     const finalize = (answerText, note) => {
         if (done)
             return;
@@ -1198,6 +1236,7 @@ export async function runBench(argv, opts = {}) {
             budgetSec: totalSec,
             hasImage,
             ...debugInfo,
+            llmCalls: llmCallRecords.slice(-24),
         });
         const payload = {
             answer,
@@ -1315,7 +1354,7 @@ export async function runBench(argv, opts = {}) {
                         fetchImpl: modelFetch,
                     });
                     try {
-                        const text = await completeOnce(llm, [{ role: 'user', content: '这是一次连通性检查，请只回复：OK' }], { timeoutMs: perTry, temperature: 0, maxTokens: 24 });
+                        const text = await completeOnce(llm, [{ role: 'user', content: '这是一次连通性检查，请只回复：OK' }], { timeoutMs: perTry, temperature: 0, maxTokens: 24, label: 'handshake' });
                         model = candidate;
                         currentModel = candidate;
                         log(`[bench] 模型握手成功（${candidate}，第 ${attempt + 1} 次尝试，${((Date.now() - startedMs) / 1000).toFixed(1)}s）`);
@@ -1736,20 +1775,32 @@ export async function runBench(argv, opts = {}) {
         const answerContext = tableTask ? `${context}${tableSpec}` : context;
         // 作答阶段优先保证能拿到正文：只给审校留一小段余量（审校是锦上添花，空草稿才是致命伤）
         const refineReserveMs = longRun ? 10_000 : Math.max(3000, Math.min(6000, Math.floor(totalSec * 120)));
-        const answerTimeoutMs = Math.min(longRun ? 70_000 : 45_000, Math.max(6000, clock.leftMs - refineReserveMs));
+        // 推理模型单次起草常需 40~70s；上限从 70s 放宽到 80s，避免刚好卡在超时边缘的题（如长表格）
+        // 被中止后只剩很短时间重试。超时后仍由下方短材料重试兜底。
+        const answerTimeoutMs = Math.min(longRun ? 80_000 : 45_000, Math.max(6000, clock.leftMs - refineReserveMs));
         benchDebug(`phase: answer start timeoutMs=${answerTimeoutMs} elapsed=${clock.usedSec().toFixed(1)}s`);
-        let draft = await answerWithLlm(llm, modelQuestion, answerContext || '（本轮检索没有获得可用材料，请基于你确定的知识给出最可能的直接答案）', answerTimeoutMs);
+        const draftQuestion = answerContext || '（本轮检索没有获得可用材料，请基于你确定的知识给出最可能的直接答案）';
+        const draftCallStart = llmCallRecords.length;
+        let draft = await answerWithLlm(llm, modelQuestion, draftQuestion, answerTimeoutMs, log, 'draft');
+        // 快速失败（连接重置/5xx 等，耗时远小于超时）先用完整材料原样重试一次，
+        // 避免一次瞬时错误就让后续重试退化成 3 篇文档的短材料。
+        const firstDraftCall = llmCallRecords[draftCallStart];
+        if (!draft && firstDraftCall && !firstDraftCall.timedOut && firstDraftCall.elapsedMs < 8000 && clock.leftMs > 12_000) {
+            log(`[bench] 初稿调用快速失败（${(firstDraftCall.elapsedMs / 1000).toFixed(1)}s，非超时），用完整材料重试`);
+            const fullRetryTimeout = Math.min(answerTimeoutMs, Math.max(6000, clock.leftMs - refineReserveMs));
+            draft = await answerWithLlm(llm, modelQuestion, draftQuestion, fullRetryTimeout, log, 'draft-retry');
+        }
         if (!draft && clock.leftMs > 6000) {
             // 推理模型在长材料/长输出题上可能耗尽响应预算或触发网关超时，返回空正文；
             // 用更短的材料 + 尽量简洁的指令重试，并给足时间（过短会在生成中途被掐断）。
             log('[bench] 初稿为空，缩短材料重试');
             const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries, preferCatalog: tableTask });
             const retryTimeout = Math.min(longRun ? 45_000 : 24_000, Math.max(4000, clock.leftMs - 2500));
-            draft = await answerWithLlm(llm, modelQuestion, `${shortCtx || '（无材料，请基于常识给出最可能的直接答案）'}\n\n（请直接给出最终答案，尽量简洁；表格/列表只保留必要列，不要解释推理过程。）`, retryTimeout);
+            draft = await answerWithLlm(llm, modelQuestion, `${shortCtx || '（无材料，请基于常识给出最可能的直接答案）'}\n\n（请直接给出最终答案，尽量简洁；表格/列表只保留必要列，不要解释推理过程。）`, retryTimeout, log, 'draft-short');
         }
         if (!draft && clock.leftMs > 4000) {
             log('[bench] 二次重试仍为空，改用极简模式');
-            draft = await answerWithLlm(llm, modelQuestion, '（检索材料暂缺，请基于你已有的知识直接给出最可能的最终答案，尽量简短。）', Math.min(12_000, Math.max(3500, clock.leftMs - 1500)));
+            draft = await answerWithLlm(llm, modelQuestion, '（检索材料暂缺，请基于你已有的知识直接给出最可能的最终答案，尽量简短。）', Math.min(12_000, Math.max(3500, clock.leftMs - 1500)), log, 'draft-min');
         }
         if (draft) {
             draft = normalizeFinalAnswer(draft, { question: textual, allowedUrls }) || draft;
@@ -1800,7 +1851,7 @@ export async function runBench(argv, opts = {}) {
                     });
                     const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}\n\n（表格中这些列目前大部分为空：${missingCols.join('、')}。请根据上述材料尽量补齐这些列；材料里确实没有来源的单元格才保留 "-"。）`;
                     const fillTimeout = Math.min(longRun ? 50_000 : 26_000, Math.max(6000, clock.leftMs - 12_000));
-                    const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout);
+                    const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout, log, 'table-gap-fill');
                     if (filled) {
                         const normalizedFill = normalizeFinalAnswer(filled, { question: textual, allowedUrls: gapAllowedUrls }) || filled;
                         const withTitles = completeTitlesFromContext(normalizedFill, fillCtx || context);
@@ -1825,7 +1876,7 @@ export async function runBench(argv, opts = {}) {
                 });
                 const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}`;
                 const fillTimeout = Math.min(longRun ? 60_000 : 30_000, Math.max(8000, clock.leftMs - 12_000));
-                const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout);
+                const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout, log, 'table-fill');
                 if (filled) {
                     const normalizedFill = normalizeFinalAnswer(filled, { question: textual, allowedUrls }) || filled;
                     const next = tableAnswerStats(normalizedFill);
@@ -1849,7 +1900,7 @@ export async function runBench(argv, opts = {}) {
                 extraQueries: allQueries,
                 preferCatalog: tableTask,
             });
-            const better = await refineWithLlm(llm, modelQuestion, refineCtx || context.slice(0, 22_000), draft, refineTimeoutMs);
+            const better = await refineWithLlm(llm, modelQuestion, refineCtx || context.slice(0, 22_000), draft, refineTimeoutMs, log);
             if (better && better.length >= 2 && !/^(无需修改|草稿(已经)?正确|没有需要修改|不需要修改|保持不变|无需改动)[。.]?$/.test(better)) {
                 const normalized = completeTitlesFromContext(normalizeFinalAnswer(better, { question: textual, allowedUrls }) || better, refineCtx || context);
                 // 表格题审校护栏：审校模型偶尔把一整张已填好的表格压成几行或把数据改回占位符，

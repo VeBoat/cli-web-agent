@@ -103,7 +103,7 @@ export interface LLMAdapter {
       tools?: ToolSchema[] | null;
       toolChoice?: 'auto' | 'none' | 'required';
     },
-  ): Promise<{ text: string; usage?: UsagePair; toolCalls?: ToolCallWire[] }>;
+  ): Promise<{ text: string; usage?: UsagePair; toolCalls?: ToolCallWire[]; finishReason?: string | null }>;
   /** 可选：列出可用模型（OpenAI 兼容 /models），诊断用 */
   listModels?(): Promise<string[]>;
 }
@@ -492,7 +492,7 @@ export class OpenAICompatAdapter implements LLMAdapter {
       tools?: ToolSchema[] | null;
       toolChoice?: 'auto' | 'none' | 'required';
     } = {},
-  ): Promise<{ text: string; usage?: UsagePair; toolCalls?: ToolCallWire[] }> {
+  ): Promise<{ text: string; usage?: UsagePair; toolCalls?: ToolCallWire[]; finishReason?: string | null }> {
     const body = this.buildBody(
       {
         model: opts.model ?? this.model,
@@ -558,19 +558,20 @@ export class OpenAICompatAdapter implements LLMAdapter {
     const usage = json?.usage
       ? { promptTokens: Number(json.usage.prompt_tokens ?? 0), completionTokens: Number(json.usage.completion_tokens ?? 0) }
       : undefined;
+    const finishReason = json?.choices?.[0]?.finish_reason;
     traceLlmWire({
       kind: 'complete',
       request: traceRequest,
       elapsedMs: Date.now() - traceStarted,
       status: response.status,
       response: {
-        finishReason: json?.choices?.[0]?.finish_reason ?? null,
+        finishReason: finishReason ?? null,
         text: text.slice(0, 300),
         textChars: text.length,
         toolCalls: (toolCalls ?? []).map((call) => ({ name: call.function.name, arguments: call.function.arguments.slice(0, 300) })),
       },
     });
-    return { text, usage, toolCalls };
+    return { text, usage, toolCalls, finishReason: finishReason ?? null };
   }
 
   /** 查询 /models（doctor 用）。 */

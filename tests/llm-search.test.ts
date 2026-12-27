@@ -111,6 +111,18 @@ describe('OpenAICompatAdapter：SSE 解析与重试', () => {
     expect(badCalls).toBe(1);
   });
 
+  it('complete 返回 finishReason 与用量，供空回复/超时诊断使用', async () => {
+    const fetchImpl = (async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '' }, finish_reason: 'length' }],
+      usage: { prompt_tokens: 120, completion_tokens: 24000 },
+    }), { status: 200 })) as typeof fetch;
+    const adapter = new OpenAICompatAdapter({ baseUrl: 'https://example.test', apiKey: 'k', model: 'm', fetchImpl });
+    const result = await adapter.complete([{ role: 'user', content: 'hi' }], { maxTokens: 24000 });
+    expect(result.text).toBe('');
+    expect(result.finishReason).toBe('length');
+    expect(result.usage).toEqual({ promptTokens: 120, completionTokens: 24000 });
+  });
+
   it('listModels 读取 /models 并返回模型 id', async () => {
     const fetchImpl = (async (url: any) => {
       expect(String(url)).toBe('https://example.test/v1/models');

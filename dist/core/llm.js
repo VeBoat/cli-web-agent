@@ -494,19 +494,20 @@ export class OpenAICompatAdapter {
         const usage = json?.usage
             ? { promptTokens: Number(json.usage.prompt_tokens ?? 0), completionTokens: Number(json.usage.completion_tokens ?? 0) }
             : undefined;
+        const finishReason = json?.choices?.[0]?.finish_reason;
         traceLlmWire({
             kind: 'complete',
             request: traceRequest,
             elapsedMs: Date.now() - traceStarted,
             status: response.status,
             response: {
-                finishReason: json?.choices?.[0]?.finish_reason ?? null,
+                finishReason: finishReason ?? null,
                 text: text.slice(0, 300),
                 textChars: text.length,
                 toolCalls: (toolCalls ?? []).map((call) => ({ name: call.function.name, arguments: call.function.arguments.slice(0, 300) })),
             },
         });
-        return { text, usage, toolCalls };
+        return { text, usage, toolCalls, finishReason: finishReason ?? null };
     }
     /** 查询 /models（doctor 用）。 */
     async listModels() {
