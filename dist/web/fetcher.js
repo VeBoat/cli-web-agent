@@ -57,6 +57,40 @@ export function isPrivateIp(ip) {
     }
     return false;
 }
+/** 路径是否像站点首页（根路径，或根目录下的 index/default/home 页）。 */
+function isHomePath(pathname) {
+    const trimmed = String(pathname ?? '').replace(/\/+$/, '');
+    return trimmed === '' || /^\/(?:index|default|home)(?:\.[a-z0-9]+)?$/i.test(trimmed);
+}
+/**
+ * 原链接带具体路径或查询参数，重定向后却落到站点首页：通常是旧链接失效后被统一跳回首页。
+ * 这类页面的正文与目标无关，不能当成抓取成功。
+ */
+export function isRedirectToSiteRoot(originalUrl, finalUrl) {
+    try {
+        const from = new URL(originalUrl);
+        const to = new URL(finalUrl);
+        if (from.toString() === to.toString())
+            return false;
+        if (!isHomePath(to.pathname) || to.search)
+            return false;
+        if (isHomePath(from.pathname) && !from.search)
+            return false;
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** 识别 HTTP 200 的软 404 页面（标题里写明 404 / 页面不存在等）。 */
+export function isSoftNotFoundTitle(title) {
+    const text = String(title ?? '').replace(/\s+/g, ' ').trim();
+    if (!text)
+        return false;
+    return /^(?:404|403|410)\b/i.test(text)
+        || /(?:^|[-–—|:：]\s*)(?:page\s+not\s+found|404\s+not\s+found)\b/i.test(text)
+        || /页面不存在|页面未找到|找不到(?:该|此)?页面|内容不存在|链接已失效/.test(text);
+}
 export async function assertPublicUrl(url, opts = {}) {
     let parsed;
     try {
@@ -201,7 +235,9 @@ export class Fetcher {
         let best = await this.fetchDirect(raw, opts.signal, opts.maxBytes ?? this.maxBytes);
         const kind = best.meta?.kind;
         const canFallback = kind !== 'pdf' && kind !== 'image' && kind !== 'binary';
-        if (canFallback && (best.error || best.text.length < 200)) {
+        // 跳回首页/软 404 说明原链接已失效，Jina / Firecrawl 拿到的也是同一个失效页面，不再浪费重试时间
+        const skipFallback = kind === 'redirect-root' || kind === 'soft-404';
+        if (canFallback && !skipFallback && (best.error || best.text.length < 200)) {
             if (this.jinaFallback) {
                 const jina = await this.fetchJina(raw, opts.signal);
                 if (jina.text.length > best.text.length)
@@ -278,6 +314,15 @@ export class Fetcher {
                     contentType, status: response.status,
                 });
             }
+            if (isRedirectToSiteRoot(url, finalUrl)) {
+                try {
+                    await response.body?.cancel();
+                }
+                catch { /* ignore */ }
+                return this.errorResult(url, finalUrl, `原链接重定向到站点首页（${finalUrl}），疑似已失效`, 'direct', {
+                    contentType, status: response.status, meta: { kind: 'redirect-root', redirectedTo: finalUrl },
+                });
+            }
             const buffer = await readLimited(response, maxBytes);
             const head = buffer.subarray(0, Math.min(8, buffer.length));
             if (isPdfResponse(finalUrl, contentType, head)) {
@@ -305,6 +350,11 @@ export class Fetcher {
             const decoded = decodeBody(buffer, contentType);
             if (/html/i.test(contentType) || /^\s*<(?:!doctype\s+html|html)/i.test(decoded)) {
                 const page = extractHtml(decoded, finalUrl);
+                if (isSoftNotFoundTitle(page.title)) {
+                    return this.errorResult(url, finalUrl, `页面是错误提示页（标题：${page.title.slice(0, 40)}），没有有效正文`, 'direct', {
+                        contentType, status: response.status, title: page.title, meta: { kind: 'soft-404' },
+                    });
+                }
                 return {
                     url, finalUrl, title: page.title, text: page.text, source: 'direct', contentType, status: response.status,
                     meta: {

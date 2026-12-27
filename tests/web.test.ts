@@ -1,7 +1,7 @@
 import iconv from 'iconv-lite';
 import { describe, expect, it } from 'vitest';
 
-import { assertPublicUrl, Fetcher, isPrivateIp } from '../src/web/fetcher.js';
+import { assertPublicUrl, Fetcher, isPrivateIp, isRedirectToSiteRoot, isSoftNotFoundTitle } from '../src/web/fetcher.js';
 import { decodeBody, detectCharset, extractHtml, flattenJson, isPdfResponse } from '../src/web/extract.js';
 
 const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -222,5 +222,57 @@ describe('HTML 表格抽取', () => {
     expect(page.text).toContain('名称');
     expect(page.text.replace(/\s+/g, ' ')).toMatch(/名称\s*\|\s*地区/);
     expect(page.text.replace(/\s+/g, ' ')).toMatch(/甲\s*\|\s*乙/);
+  });
+});
+
+describe('失效链接识别：重定向回首页与软 404', () => {
+  const html = `<html><head><title>站点首页</title></head><body><article><p>${'首页内容。'.repeat(40)}</p></article></body></html>`;
+
+  it('isRedirectToSiteRoot 只对「有具体路径却跳回首页」生效', () => {
+    expect(isRedirectToSiteRoot('https://results.example.gov/12246/default.htm', 'https://www.example.gov/')).toBe(true);
+    expect(isRedirectToSiteRoot('https://example.com/?p=123', 'https://example.com/')).toBe(true);
+    expect(isRedirectToSiteRoot('https://example.com/old', 'https://example.com/index.html')).toBe(true);
+    // 正常的深层跳转或原本就是首页不被视为异常
+    expect(isRedirectToSiteRoot('https://short.example/1', 'https://final.example/data')).toBe(false);
+    expect(isRedirectToSiteRoot('https://example.com/', 'https://www.example.com/')).toBe(false);
+    expect(isRedirectToSiteRoot('https://example.com/index.htm', 'https://example.com/')).toBe(false);
+    expect(isRedirectToSiteRoot('https://example.com/a', 'https://example.com/a')).toBe(false);
+  });
+
+  it('isSoftNotFoundTitle 识别 404/页面不存在标题', () => {
+    expect(isSoftNotFoundTitle('404 - Sauce not found - Australian Electoral Commission')).toBe(true);
+    expect(isSoftNotFoundTitle('Page Not Found | Example')).toBe(true);
+    expect(isSoftNotFoundTitle('页面不存在 - 某某网')).toBe(true);
+    expect(isSoftNotFoundTitle('HTTP 404 - Wikipedia')).toBe(false);
+    expect(isSoftNotFoundTitle('2004 Federal Election - Australian Electoral Commission')).toBe(false);
+  });
+
+  it('抓取时把重定向到首页判为失败，不把首页正文当证据', async () => {
+    const fetchImpl = (async (input: any) => {
+      if (String(input).includes('results.example.gov')) {
+        return new Response(null, { status: 302, headers: { location: 'https://www.example.gov/' } });
+      }
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }) as typeof fetch;
+    const fetcher = new Fetcher({ fetchImpl, lookupImpl: publicLookup, jinaFallback: true });
+    const result = await fetcher.get('https://results.example.gov/12246/default.htm');
+    expect(result.error).toContain('站点首页');
+    expect(result.text).toBe('');
+    expect(result.meta?.kind).toBe('redirect-root');
+    expect(result.finalUrl).toBe('https://www.example.gov/');
+    // 原链接本来就是首页则正常放行
+    const home = await fetcher.get('https://www.example.gov/');
+    expect(home.error).toBeUndefined();
+    expect(home.text.length).toBeGreaterThan(20);
+  });
+
+  it('HTTP 200 但标题是 404/页面不存在时判为失败', async () => {
+    const notFound = `<html><head><title>404 - Sauce not found - Australian Electoral Commission</title></head><body><article><p>${'站点导航与说明。'.repeat(40)}</p></article></body></html>`;
+    const fetchImpl = (async () => new Response(notFound, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } })) as typeof fetch;
+    const fetcher = new Fetcher({ fetchImpl, lookupImpl: publicLookup, jinaFallback: false });
+    const result = await fetcher.get('https://www.example.gov/elections/federal_elections/2004/results/HouseResultsMenu-12246.htm');
+    expect(result.error).toContain('错误提示页');
+    expect(result.text).toBe('');
+    expect(result.meta?.kind).toBe('soft-404');
   });
 });
