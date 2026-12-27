@@ -1790,15 +1790,28 @@ export async function runBench(argv, opts = {}) {
             const fullRetryTimeout = Math.min(answerTimeoutMs, Math.max(6000, clock.leftMs - refineReserveMs));
             draft = await answerWithLlm(llm, modelQuestion, draftQuestion, fullRetryTimeout, log, 'draft-retry');
         }
+        // 推理模型把输出预算全花在推理上（finish=length 且正文为空）时，说明这道题需要的思考量很大：
+        // 再用很短的超时另起一次大请求，多半会在生成中途被中止；被中止的大请求会留下未结算的用量，
+        // 所以只在剩余时间足够容纳一次完整生成时才重试（并把超时放宽到尽量完整），否则直接跳过。
+        const draftExhausted = (rec) => Boolean(rec && rec.ok && rec.finishReason === 'length' && (rec.chars ?? 0) === 0);
         if (!draft && clock.leftMs > 6000) {
-            // 推理模型在长材料/长输出题上可能耗尽响应预算或触发网关超时，返回空正文；
-            // 用更短的材料 + 尽量简洁的指令重试，并给足时间（过短会在生成中途被掐断）。
-            log('[bench] 初稿为空，缩短材料重试');
-            const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries, preferCatalog: tableTask });
-            const retryTimeout = Math.min(longRun ? 45_000 : 24_000, Math.max(4000, clock.leftMs - 2500));
-            draft = await answerWithLlm(llm, modelQuestion, `${shortCtx || '（无材料，请基于常识给出最可能的直接答案）'}\n\n（请直接给出最终答案，尽量简洁；表格/列表只保留必要列，不要解释推理过程。）`, retryTimeout, log, 'draft-short');
+            const lastCall = llmCallRecords[llmCallRecords.length - 1];
+            const exhausted = draftExhausted(lastCall);
+            const shortWindow = longRun ? 70_000 : 24_000;
+            if (exhausted && clock.leftMs < shortWindow + 5000) {
+                log(`[bench] 初稿推理耗尽输出预算且剩余 ${(clock.leftMs / 1000).toFixed(0)}s 不足一次完整重试，跳过短材料重试`);
+            }
+            else {
+                log('[bench] 初稿为空，缩短材料重试');
+                const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries, preferCatalog: tableTask });
+                const retryTimeout = Math.min(shortWindow, Math.max(4000, clock.leftMs - 4000));
+                draft = await answerWithLlm(llm, modelQuestion, `${shortCtx || '（无材料，请基于常识给出最可能的直接答案）'}\n\n（请直接给出最终答案，尽量简洁；表格/列表只保留必要列，不要解释推理过程。）`, retryTimeout, log, 'draft-short');
+            }
         }
-        if (!draft && clock.leftMs > 4000) {
+        const lastAfterShort = llmCallRecords[llmCallRecords.length - 1];
+        // 极简模式只用于「模型愿意快答、只是材料不对」的场景；上一次若已耗尽推理预算或本身超时，
+        // 12s 窗口只会再次中止请求，跳过。
+        if (!draft && !draftExhausted(lastAfterShort) && !lastAfterShort?.timedOut && clock.leftMs > 4000) {
             log('[bench] 二次重试仍为空，改用极简模式');
             draft = await answerWithLlm(llm, modelQuestion, '（检索材料暂缺，请基于你已有的知识直接给出最可能的最终答案，尽量简短。）', Math.min(12_000, Math.max(3500, clock.leftMs - 1500)), log, 'draft-min');
         }
@@ -1841,7 +1854,10 @@ export async function runBench(argv, opts = {}) {
                 ranked = dedupe([...ranked, ...gapHits]);
                 debugInfo.gapDocs = { missingCols, queries: gapQueries, hits: gapHits.length, fetched: gapFetched };
                 log(`[bench] 表格缺口补检：入库材料 ${docs.length} 条（其中抓取 ${gapFetched} 条，已用 ${clock.usedSec().toFixed(1)}s）`);
-                if (clock.leftMs > 26_000) {
+                // 补表与初稿重试同理：剩余时间不够一个完整窗口时不要硬起请求，否则多半在生成中途被中止，
+                // 被中止的大请求会留下未结算的用量；窗口足够时才调用，超时也按完整窗口给。
+                const gapFillWindow = longRun ? 50_000 : 26_000;
+                if (clock.leftMs > gapFillWindow + 8000) {
                     const gapAllowedUrls = [...allowedUrls, ...gapHits.map((hit) => hit.url)];
                     const fillCtx = buildContext(docs, modelQuestion, {
                         totalChars: longRun ? 42_000 : 28_000,
@@ -1850,7 +1866,7 @@ export async function runBench(argv, opts = {}) {
                         preferCatalog: tableTask,
                     });
                     const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}\n\n（表格中这些列目前大部分为空：${missingCols.join('、')}。请根据上述材料尽量补齐这些列；材料里确实没有来源的单元格才保留 "-"。）`;
-                    const fillTimeout = Math.min(longRun ? 50_000 : 26_000, Math.max(6000, clock.leftMs - 12_000));
+                    const fillTimeout = Math.min(gapFillWindow, Math.max(6000, clock.leftMs - 8000));
                     const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout, log, 'table-gap-fill');
                     if (filled) {
                         const normalizedFill = normalizeFinalAnswer(filled, { question: textual, allowedUrls: gapAllowedUrls }) || filled;
@@ -1864,7 +1880,8 @@ export async function runBench(argv, opts = {}) {
             }
         }
         // 表格题兜底补表：初稿只有表头、整表全占位或某列全空时，用更明确的补表提示再生成一次，取更完整的一版
-        if (tableTask && !tableGapTried && clock.leftSec() > 24) {
+        const tableFillWindow = longRun ? 60_000 : 30_000;
+        if (tableTask && !tableGapTried && clock.leftMs > tableFillWindow + 8000) {
             const before = tableAnswerStats(draft);
             if (!draft || tableAnswerNeedsRetry(draft)) {
                 log(`[bench] 表格不完整（rows=${before.rows} filled=${before.filled}/${before.cells} emptyCols=${before.emptyColumns}），补表重试`);
@@ -1875,7 +1892,7 @@ export async function runBench(argv, opts = {}) {
                     preferCatalog: tableTask,
                 });
                 const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}`;
-                const fillTimeout = Math.min(longRun ? 60_000 : 30_000, Math.max(8000, clock.leftMs - 12_000));
+                const fillTimeout = Math.min(tableFillWindow, Math.max(8000, clock.leftMs - 8000));
                 const filled = await answerWithLlm(llm, modelQuestion, fillPrompt, fillTimeout, log, 'table-fill');
                 if (filled) {
                     const normalizedFill = normalizeFinalAnswer(filled, { question: textual, allowedUrls }) || filled;
@@ -1893,7 +1910,9 @@ export async function runBench(argv, opts = {}) {
         debugInfo.contextChars = context.length;
         // 6) 剩余时间充足时审校一遍（预检安全模式下时间不足则跳过，保证先交出初稿）
         if (draft && clock.leftSec() > (tableTask ? 26 : (longRun ? 17 : 12))) {
-            const refineTimeoutMs = Math.min(longRun ? 40_000 : 28_000, Math.max(4000, clock.leftMs - 8000));
+            // 审校超时给足（长题最多 70s）：中途被中止的大请求会留下未结算的用量，
+            // 宁可让审校自然跑完，也不要因为 40s 的硬上限把它掐断。
+            const refineTimeoutMs = Math.min(longRun ? 70_000 : 30_000, Math.max(4000, clock.leftMs - 8000));
             const refineCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, longRun ? 7 : 6), modelQuestion, {
                 totalChars: longRun ? (tableTask ? 40_000 : 28_000) : 22_000,
                 perDocChars: tableTask ? 6500 : (longRun ? 5500 : 4500),
