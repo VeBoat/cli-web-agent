@@ -203,6 +203,16 @@ describe('DBpedia 实体知识卡（通用能力）', () => {
     expect(extractLookupPhrases('The Black Sea is a sea. What is its depth?', [])).toContain('Black Sea');
   });
 
+  it('过滤检索词、占位符与月份尾巴', () => {
+    // 引号里的单个小写检索词不是实体
+    expect(extractLookupPhrases('find titles including "migrate" and "immigrate"', [])).toEqual([]);
+    // 占位符与全大写代号跳过
+    expect(extractLookupPhrases('A player (Person A) in Sports Season B won.', [])).toEqual([]);
+    expect(extractLookupPhrases('Date format is MM YYYY in the doc.', [])).toEqual([]);
+    // 月份不被连接词带进实体名
+    expect(extractLookupPhrases('Prime Minister Modi made a visit to the UAE on May 15th.', [])).toEqual(['Prime Minister Modi']);
+  });
+
   it('实体候选需与题面词面高度吻合，并要求覆盖率', () => {
     const context = 'Who is the most recurring Hugo Award winner from 2016 to 2022 in the Allegheny County library catalogues?';
     const entities = pickDbpediaEntities([
@@ -234,5 +244,21 @@ describe('DBpedia 实体知识卡（通用能力）', () => {
     ], context);
     expect(dup).toHaveLength(1);
     expect(dup[0].comment).toBe('longer description');
+  });
+
+  it('过滤空泛单词与占位符实体', () => {
+    const context = 'A senior official works with the White House on policy.';
+    const entities = pickDbpediaEntities([
+      { resource: ['http://dbpedia.org/resource/White_House'], label: ['White House'], typeName: ['Building'], comment: ['Official residence.'], refCount: ['500'] },
+      { resource: ['http://dbpedia.org/resource/White'], label: ['White'], typeName: ['Colour'], comment: ['White is a color.'], refCount: ['90'] },
+      { resource: ['http://dbpedia.org/resource/Person_A'], label: ['Person A'], comment: ['placeholder'] },
+      { resource: ['http://dbpedia.org/resource/Furthermore'], label: ['Furthermore'] },
+    ], context);
+    // 有多词命中时单词命中的泛化实体（White）被丢掉
+    expect(entities.map((item) => item.label)).toEqual(['White House']);
+    const onlySingle = pickDbpediaEntities([
+      { resource: ['http://dbpedia.org/resource/China'], label: ['China'], typeName: ['Place'], comment: ['Country in East Asia.'], refCount: ['10000'] },
+    ], 'What happened in China in 1997?');
+    expect(onlySingle.map((item) => item.label)).toEqual(['China']);
   });
 });

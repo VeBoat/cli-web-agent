@@ -10,6 +10,24 @@ const SENTENCE_STOP = new Set([
     'Please', 'In', 'On', 'At', 'Of', 'Start', 'Using', 'Some', 'This', 'That', 'It', 'He', 'She', 'They',
     'We', 'I', 'If', 'From', 'With', 'During', 'After', 'Before', 'Between', 'Among', 'Under', 'Over',
     'To', 'For', 'And', 'But', 'One', 'Two', 'Suppose', 'Assume', 'Consider', 'Give', 'Name', 'Tell',
+    // 句首/从句首的虚词、连接副词与常见动词（避免当成实体名）
+    'Furthermore', 'Moreover', 'However', 'Additionally', 'Meanwhile', 'Therefore', 'Thus', 'Hence',
+    'Overall', 'Instead', 'Besides', 'Also', 'Then', 'Next', 'Finally', 'First', 'Second', 'Third',
+    'Last', 'Recently', 'Typically', 'Generally', 'Specifically', 'Notably', 'Importantly',
+    'Interestingly', 'According', 'Unlike', 'Despite', 'Although', 'While', 'Whereas', 'Because',
+    'Since', 'Unless', 'Both', 'Each', 'Every', 'All', 'Many', 'Most', 'No', 'Not', 'Only', 'Other',
+    'Another', 'Such', 'These', 'Those', 'Its', 'Their', 'His', 'Her', 'Our', 'Your', 'My', 'Based',
+    'Given', 'Following', 'Including', 'Excluding', 'Regarding', 'Concerning', 'Here', 'There',
+    'Date', 'Format', 'Note', 'Step', 'Example', 'Question', 'Answer', 'Source', 'Table', 'Figure',
+]);
+const MONTHS = new Set([
+    'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+    'October', 'November', 'December',
+]);
+// 单字实体里明显不是题面主体的词（颜色、连接副词等）
+const JUNK_SINGLE = new Set([
+    'furthermore', 'moreover', 'however', 'based', 'white', 'black', 'red', 'green', 'blue', 'yellow',
+    'orange', 'purple', 'pink', 'brown', 'grey', 'gray', 'white', 'colour', 'color',
 ]);
 const QUERY_STOP = new Set([
     'how', 'many', 'much', 'who', 'what', 'when', 'where', 'which', 'why', 'does', 'did', 'is', 'are',
@@ -80,10 +98,22 @@ function tokenInSet(token, hay) {
 export function extractLookupPhrases(question, queries = []) {
     const out = [];
     const push = (raw) => {
-        const text = String(raw ?? '').replace(/[“”‘’"']/g, '').replace(/\s+/g, ' ').trim();
+        const text = String(raw ?? '')
+            .replace(/[“”‘’"']/g, '')
+            .replace(/\s+/g, ' ')
+            .replace(/^[\s.,;:]+|[\s.,;:]+$/g, '')
+            .trim();
         if (text.length < 2 || text.length > 80)
             return;
         if (!/[A-Za-z]/.test(text))
+            return;
+        // 单个小写词多是被引用的检索词/普通词（如 "migrate"），不是实体名
+        if (!/\s/.test(text) && text === text.toLowerCase())
+            return;
+        // 占位符与全大写代号（如 Person A、Sports Season B、MM YYYY）不是可查实体
+        if (/\b(?:person|player|team|season|city|country|company|character|school|club|event|place|location)\s+[A-Z0-9]\b/i.test(text))
+            return;
+        if (/^[A-Z0-9]{2,}(?:\s+[A-Z0-9]{2,})+$/.test(text))
             return;
         if (out.some((item) => item.toLowerCase() === text.toLowerCase()))
             return;
@@ -100,6 +130,12 @@ export function extractLookupPhrases(question, queries = []) {
             run.pop();
         while (run.length > 0 && SENTENCE_STOP.has(run[0]))
             run.shift();
+        // 去掉尾部被连接词带上的月份（如 "UAE on May" → "UAE"）
+        while (run.length > 1 && MONTHS.has(run[run.length - 1])) {
+            run.pop();
+            if (run.length > 0 && CONNECTORS.has(run[run.length - 1].toLowerCase()))
+                run.pop();
+        }
         if (run.length >= 2 || (run.length === 1 && run[0].length >= 4))
             push(run.join(' '));
         run = [];
@@ -140,8 +176,14 @@ export function pickDbpediaEntities(docs, context, maxEntities = 2) {
         const label = stripLookupMarkup(first(doc.label));
         if (!resource || !label)
             continue;
+        if (/^(?:person|player|team|season|city|country|company|character|school|club|event|place|location)\s+[A-Z0-9]$/i.test(label))
+            continue;
         const tokens = nameTokens(label);
         if (tokens.length === 0 || tokens.length > 8)
+            continue;
+        if (tokens.length === 1 && JUNK_SINGLE.has(tokens[0]))
+            continue;
+        if (/^[A-Z0-9]{2,}(?:\s+[A-Z0-9]{2,})+$/.test(label))
             continue;
         const matchedTokens = tokens.filter((token) => tokenInSet(token, hay)).length;
         const coverage = matchedTokens / tokens.length;
@@ -151,6 +193,8 @@ export function pickDbpediaEntities(docs, context, maxEntities = 2) {
             continue;
         const typeName = stripLookupMarkup(first(doc.typeName)).slice(0, 80);
         const comment = stripLookupMarkup(first(doc.comment)).slice(0, 400);
+        if (!typeName && !comment)
+            continue;
         const refCount = Number(first(doc.refCount)) || 0;
         const entity = { resource, label, typeName, comment, matchedTokens, coverage, refCount };
         const prev = picked.get(resource);
@@ -158,11 +202,13 @@ export function pickDbpediaEntities(docs, context, maxEntities = 2) {
             picked.set(resource, entity);
         }
     }
-    return [...picked.values()]
-        .sort((a, b) => b.coverage - a.coverage
+    const sorted = [...picked.values()].sort((a, b) => b.coverage - a.coverage
         || b.matchedTokens - a.matchedTokens
-        || b.refCount - a.refCount)
-        .slice(0, Math.max(1, maxEntities));
+        || b.refCount - a.refCount);
+    // 有「多词命中」的实体时，不再把单词命中的泛化实体塞进第二张卡（如 White House 之后的 White）
+    const hasMultiWord = sorted.some((item) => item.matchedTokens >= 2);
+    const filtered = hasMultiWord ? sorted.filter((item) => item.matchedTokens >= 2) : sorted;
+    return filtered.slice(0, Math.max(1, maxEntities));
 }
 async function lookupPhrase(phrase, opts) {
     const budget = Math.min(6000, remainingMs(opts));

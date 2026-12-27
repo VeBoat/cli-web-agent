@@ -1408,13 +1408,16 @@ export async function runBench(argv, opts = {}) {
         trace.add('assistant', `检索计划：${JSON.stringify(queries)}`);
         debugInfo.queries = queries;
         // 2.5) 实体知识卡（DBpedia Lookup）：与搜索阶段并行发起，不额外占用墙钟时间
-        const knowledgePromise = collectDbpediaDocs(evidenceQuestion, [...toolQueries, ...phrases, ...planned, ...queries], {
-            log,
-            deadline: Date.now() + Math.min(16_000, Math.max(4000, clock.leftMs - generationReserveMs - 10_000)),
-        }).catch((error) => {
-            log(`[bench] DBpedia 补充失败：${errText(error)}`);
-            return [];
-        });
+        // 表格题要的是结构化数据清单，实体简介没有帮助，直接跳过
+        const knowledgePromise = (tableTask
+            ? Promise.resolve([])
+            : collectDbpediaDocs(evidenceQuestion, [...toolQueries, ...phrases, ...planned, ...queries], {
+                log,
+                deadline: Date.now() + Math.min(16_000, Math.max(4000, clock.leftMs - generationReserveMs - 10_000)),
+            }).catch((error) => {
+                log(`[bench] DBpedia 补充失败：${errText(error)}`);
+                return [];
+            }));
         // 3) 多引擎并行搜索
         benchDebug(`phase: search start queries=${queries.length} elapsed=${clock.usedSec().toFixed(1)}s`);
         const firstRetrievalAvailMs = Math.max(0, clock.leftMs - generationReserveMs);
