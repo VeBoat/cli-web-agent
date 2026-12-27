@@ -25,6 +25,12 @@ import {
   reconstructAbstract,
   titleMatchesTerms,
 } from '../src/bench/scholar.js';
+import {
+  extractLookupPhrases,
+  isEnglishKnowledgeQuestion,
+  pickDbpediaEntities,
+  stripLookupMarkup,
+} from '../src/bench/knowledge.js';
 
 describe('harness-bench 协议适配', () => {
   it('解析平台固定参数：--baseurl / --key / prompt "<题面>"', () => {
@@ -170,5 +176,63 @@ describe('学术文献检索（OpenAlex 通用能力）', () => {
     expect(monthYearLabel('', 2021)).toBe('2021');
     expect(crossrefMonthYear({ published: { 'date-parts': [[2024, 6, 1]] } })).toEqual({ label: 'June 2024', year: 2024 });
     expect(crossrefMonthYear({ issued: { 'date-parts': [[2020]] } })).toEqual({ label: '2020', year: 2020 });
+  });
+});
+
+describe('DBpedia 实体知识卡（通用能力）', () => {
+  it('清理高亮标记与 HTML 实体', () => {
+    expect(stripLookupMarkup('<B>Hugo</B> <B>Award</B>')).toBe('Hugo Award');
+    expect(stripLookupMarkup('A &amp; B &quot;quoted&quot;')).toBe('A & B "quoted"');
+  });
+
+  it('只对英文为主的题面启用', () => {
+    expect(isEnglishKnowledgeQuestion('Who is the most recurring Hugo Award winner?')).toBe(true);
+    expect(isEnglishKnowledgeQuestion('请统计从2001年到2025年每年的春晚收视率，并说明数据来源')).toBe(false);
+    expect(isEnglishKnowledgeQuestion('What is the capital? 请回答')).toBe(false);
+  });
+
+  it('从题面提取专有名词短语（引号短语、首字母大写词组、英文短查询）', () => {
+    const q = 'Who is the most recurring Hugo Award winner from 2016 to 2022 in the Allegheny County library catalogues?';
+    const phrases = extractLookupPhrases(q, ['Hugo Award most wins']);
+    expect(phrases[0]).toBe('Hugo Award');
+    expect(phrases).toContain('Allegheny County');
+    // 含疑问/泛化词的查询不当作实体名；干净的短英文查询可以作为补充
+    expect(phrases).not.toContain('Hugo Award most wins');
+    expect(extractLookupPhrases('请解释一下。', ['Hugo Award', 'most wins'])).toEqual(['Hugo Award']);
+    // 句子开头的疑问词/冠词不会被当成实体
+    expect(extractLookupPhrases('The Black Sea is a sea. What is its depth?', [])).toContain('Black Sea');
+  });
+
+  it('实体候选需与题面词面高度吻合，并要求覆盖率', () => {
+    const context = 'Who is the most recurring Hugo Award winner from 2016 to 2022 in the Allegheny County library catalogues?';
+    const entities = pickDbpediaEntities([
+      {
+        resource: ['http://dbpedia.org/resource/Hugo_Award'],
+        label: ['<B>Hugo</B> <B>Award</B>'],
+        typeName: ['Award'],
+        comment: ['The <B>Hugo</B> <B>Award</B> is an annual literary award.'],
+        refCount: ['43'],
+      },
+      {
+        resource: ['http://dbpedia.org/resource/Hugo_Award_for_Best_Dramatic_Presentation'],
+        label: ['<B>Hugo</B> <B>Award</B> for Best Dramatic Presentation'],
+        refCount: ['18'],
+      },
+      {
+        resource: ['http://dbpedia.org/resource/United_States'],
+        label: ['United States'],
+        refCount: ['151658'],
+      },
+    ], context);
+    expect(entities.map((item) => item.label)).toEqual(['Hugo Award']);
+    expect(entities[0].comment).toBe('The Hugo Award is an annual literary award.');
+    expect(entities[0].typeName).toBe('Award');
+    // 同一实体多条结果去重
+    const dup = pickDbpediaEntities([
+      { resource: ['http://dbpedia.org/resource/Hugo_Award'], label: ['Hugo Award'], comment: ['short'] },
+      { resource: ['http://dbpedia.org/resource/Hugo_Award'], label: ['Hugo Award'], comment: ['longer description'] },
+    ], context);
+    expect(dup).toHaveLength(1);
+    expect(dup[0].comment).toBe('longer description');
   });
 });

@@ -32,6 +32,7 @@ import { buildContext, chooseModel, cleanAnswerText, completeTitlesFromContext, 
 import { BenchTrace } from './trace.js';
 import { fetchRemoteImage } from './media.js';
 import { collectScholarDocs } from './scholar.js';
+import { collectDbpediaDocs } from './knowledge.js';
 import { benchDebug, installProxyFetch, resetProxyAgents, setProxyHostWhitelist } from './proxy.js';
 export const BENCH_VERSION = 'bench-1';
 const FALLBACK_ANSWER = '未能在限定时间内找到可靠答案。';
@@ -1406,6 +1407,14 @@ export async function runBench(argv, opts = {}) {
         log(`[bench] 检索计划（${queries.length}）：${JSON.stringify(queries)}`);
         trace.add('assistant', `检索计划：${JSON.stringify(queries)}`);
         debugInfo.queries = queries;
+        // 2.5) 实体知识卡（DBpedia Lookup）：与搜索阶段并行发起，不额外占用墙钟时间
+        const knowledgePromise = collectDbpediaDocs(evidenceQuestion, [...toolQueries, ...phrases, ...planned, ...queries], {
+            log,
+            deadline: Date.now() + Math.min(16_000, Math.max(4000, clock.leftMs - generationReserveMs - 10_000)),
+        }).catch((error) => {
+            log(`[bench] DBpedia 补充失败：${errText(error)}`);
+            return [];
+        });
         // 3) 多引擎并行搜索
         benchDebug(`phase: search start queries=${queries.length} elapsed=${clock.usedSec().toFixed(1)}s`);
         const firstRetrievalAvailMs = Math.max(0, clock.leftMs - generationReserveMs);
@@ -1499,6 +1508,25 @@ export async function runBench(argv, opts = {}) {
                 log(`[bench] 学术补充失败：${errText(error)}`);
             }
         }
+        // 4.4b) 接收并行的实体知识卡（已完成则零等待；仍在等待时最多再等 2.5s）
+        try {
+            const knowledgeDocs = await withTimeout(knowledgePromise, 2500, []);
+            let addedKnowledge = 0;
+            const knowledgeCap = tableTask ? 28 : (longRun ? 23 : 17);
+            for (const doc of knowledgeDocs) {
+                if (docs.length >= knowledgeCap || seenDocs.has(doc.url))
+                    continue;
+                docs.push(doc);
+                seenDocs.add(doc.url);
+                addedKnowledge += 1;
+            }
+            if (addedKnowledge > 0)
+                log(`[bench] 实体知识卡入池 ${addedKnowledge} 条（已用 ${clock.usedSec().toFixed(1)}s）`);
+            debugInfo.knowledgeDocs = addedKnowledge;
+        }
+        catch {
+            // 知识卡只是补充材料，失败不影响主流程
+        }
         // 4.5) 二轮补充检索：看首轮标题/摘要后让模型针对缺口改写查询（时间足够才做）
         const followQueries = [];
         // 首轮材料明显不足（命中少/正文少/没有覆盖题面核心实体）且时间宽裕时才做二轮补充检索；
@@ -1567,6 +1595,9 @@ export async function runBench(argv, opts = {}) {
             // 结构化学术元数据（OpenAlex/Crossref：期刊目录/论文标题摘要）是可信一手线索，避免被普通网页挤出上下文
             if (doc.source === 'openalex' || doc.source === 'openalex-journal' || doc.source === 'crossref' || doc.source === 'crossref-journal')
                 score += 1.6;
+            // DBpedia 实体卡（维基条目类型 + 简介）词面已由 pickDbpediaEntities 过滤，适度加权避免被短摘要挤掉
+            if (doc.source === 'dbpedia')
+                score += 1.1;
             // 表格题优先采用名单/名录/一览/统计/报告类页面，这类页面才可能承载整张表的数据
             if (tableTask && /名单|名录|一览|列表|目录|排名|排行|统计|报告|数据|list|ranking|statistics|report|catalog/i.test(`${doc.title ?? ''} ${doc.url ?? ''}`))
                 score += 1.2;

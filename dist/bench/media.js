@@ -13,7 +13,7 @@ const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleW
  * 注意：Node fetch 的 Range 头写 "bytes=0-262143"，而 curl -r 只认 "0-262143"，
  * 传入时统一去掉 "bytes=" 前缀，否则会发出非法 Range 被服务器回 416。
  */
-function curlFetch(url, opts = {}) {
+export function curlFetch(url, opts = {}) {
     return new Promise((resolve) => {
         const timeoutMs = Math.max(2000, opts.timeoutMs ?? 8000);
         const args = [
