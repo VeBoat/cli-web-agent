@@ -31,6 +31,7 @@ import { Fetcher } from '../web/fetcher.js';
 import { buildContext, chooseModel, cleanAnswerText, completeTitlesFromContext, evidenceSufficient, extractImageUrls, extractTableColumns, isPrimaryDocSource, isTableQuestion, fallbackQueries, hasImagePrompt, mergeQueries, normalizeFinalAnswer, originQueries, phraseQueries, pickDiverse, queryKeywords, rankHits, siteQueries, stripMarkdownImages, tableAnswerNeedsRetry, tableSparseColumnNames, tableAnswerStats, tableColumnQueries, } from './helpers.js';
 import { BenchTrace } from './trace.js';
 import { fetchRemoteImage } from './media.js';
+import { collectScholarDocs } from './scholar.js';
 import { benchDebug, installProxyFetch, resetProxyAgents, setProxyHostWhitelist } from './proxy.js';
 export const BENCH_VERSION = 'bench-1';
 const FALLBACK_ANSWER = '未能在限定时间内找到可靠答案。';
@@ -1472,6 +1473,32 @@ export async function runBench(argv, opts = {}) {
         else {
             addSnippetDocs(ranked, longRun ? 16 : 12);
         }
+        // 4.4) 学术文献补充：OpenAlex 公开元数据（英文论文/期刊长尾检索的通用来源，不依赖站点适配器）
+        if (clock.leftMs > generationReserveMs + 14_000) {
+            try {
+                const scholarBudgetMs = Math.min(tableTask ? 15_000 : 10_000, Math.max(3000, clock.leftMs - generationReserveMs - 6000));
+                const scholarDocs = await collectScholarDocs(evidenceQuestion, [...toolQueries, ...phrases, ...planned, ...queries], {
+                    apiKey: env.get('OPENALEX_API_KEY') || undefined,
+                    log,
+                    deadline: Date.now() + scholarBudgetMs,
+                });
+                let addedScholar = 0;
+                const scholarDocCap = tableTask ? 28 : (longRun ? 22 : 16);
+                for (const doc of scholarDocs) {
+                    if (docs.length >= scholarDocCap || seenDocs.has(doc.url))
+                        continue;
+                    docs.push(doc);
+                    seenDocs.add(doc.url);
+                    addedScholar += 1;
+                }
+                if (addedScholar > 0)
+                    log(`[bench] 学术补充入池 ${addedScholar} 条（已用 ${clock.usedSec().toFixed(1)}s）`);
+                debugInfo.scholarDocs = addedScholar;
+            }
+            catch (error) {
+                log(`[bench] 学术补充失败：${errText(error)}`);
+            }
+        }
         // 4.5) 二轮补充检索：看首轮标题/摘要后让模型针对缺口改写查询（时间足够才做）
         const followQueries = [];
         // 首轮材料明显不足（命中少/正文少/没有覆盖题面核心实体）且时间宽裕时才做二轮补充检索；
@@ -1537,8 +1564,11 @@ export async function runBench(argv, opts = {}) {
             }
             if (isPrimaryDocSource(doc.source))
                 score += 1.5;
+            // 结构化学术元数据（OpenAlex/Crossref：期刊目录/论文标题摘要）是可信一手线索，避免被普通网页挤出上下文
+            if (doc.source === 'openalex' || doc.source === 'openalex-journal' || doc.source === 'crossref' || doc.source === 'crossref-journal')
+                score += 1.6;
             // 表格题优先采用名单/名录/一览/统计/报告类页面，这类页面才可能承载整张表的数据
-            if (tableTask && /名单|名录|一览|列表|排名|排行|统计|报告|数据|list|ranking|statistics|report/i.test(`${doc.title ?? ''} ${doc.url ?? ''}`))
+            if (tableTask && /名单|名录|一览|列表|目录|排名|排行|统计|报告|数据|list|ranking|statistics|report|catalog/i.test(`${doc.title ?? ''} ${doc.url ?? ''}`))
                 score += 1.2;
             // 字典/单字释义页对非字词释义题没有帮助，降权避免挤掉新闻/百科正文
             const title = String(doc.title ?? '');

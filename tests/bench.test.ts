@@ -16,6 +16,15 @@ import {
   tableSparseColumnNames,
 } from '../src/bench/helpers.js';
 import { BenchTrace, validateTraceRow } from '../src/bench/trace.js';
+import {
+  crossrefMonthYear,
+  extractJournalNames,
+  extractQuotedTerms,
+  extractYearRange,
+  monthYearLabel,
+  reconstructAbstract,
+  titleMatchesTerms,
+} from '../src/bench/scholar.js';
 
 describe('harness-bench 协议适配', () => {
   it('解析平台固定参数：--baseurl / --key / prompt "<题面>"', () => {
@@ -135,5 +144,31 @@ describe('表格空列识别', () => {
   it('稀疏列：填充率低于阈值时列出列名', () => {
     const table = '| 年份 | 收视率 | 导演 | 冠名商 |\n|---|---|---|---|\n| 2001 | - | 王冼平 | 甲 |\n| 2002 | - | 陈雨露 | 乙 |\n| 2003 | - | 金越 | - |\n| 2004 | - | 袁德旺 | - |';
     expect(tableSparseColumnNames(table)).toEqual(['收视率']);
+  });
+});
+
+describe('学术文献检索（OpenAlex 通用能力）', () => {
+  it('从题面提取期刊名与年份区间', () => {
+    const q = 'Please find articles published in the Journal of Applied Physics and the American Journal of Sociology from 2020 to 2024, with titles including "migrate" and "immigrate".';
+    expect(extractJournalNames(q)).toEqual(['Journal of Applied Physics', 'American Journal of Sociology']);
+    expect(extractYearRange(q)).toEqual({ from: 2020, to: 2024 });
+    expect(extractQuotedTerms(q)).toEqual(['migrate', 'immigrate']);
+    expect(extractYearRange('统计2015-2024年的数据')).toEqual({ from: 2015, to: 2024 });
+    expect(extractJournalNames('普通题目没有期刊')).toEqual([]);
+  });
+
+  it('标题关键词匹配覆盖常见词形变化', () => {
+    expect(titleMatchesTerms('Internal Migration and Urban Growth', ['migrate', 'immigrate'])).toBe(true);
+    expect(titleMatchesTerms('Immigrants and the Welfare State', ['migrate', 'immigrate'])).toBe(true);
+    expect(titleMatchesTerms('The Network Society', ['migrate', 'immigrate'])).toBe(false);
+  });
+
+  it('还原摘要与月份年份标签', () => {
+    expect(reconstructAbstract({ Machine: [0], learning: [1], works: [2] })).toBe('Machine learning works');
+    expect(reconstructAbstract(null)).toBe('');
+    expect(monthYearLabel('2024-06-01', 2024)).toBe('June 2024');
+    expect(monthYearLabel('', 2021)).toBe('2021');
+    expect(crossrefMonthYear({ published: { 'date-parts': [[2024, 6, 1]] } })).toEqual({ label: 'June 2024', year: 2024 });
+    expect(crossrefMonthYear({ issued: { 'date-parts': [[2020]] } })).toEqual({ label: '2020', year: 2020 });
   });
 });

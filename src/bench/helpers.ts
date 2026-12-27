@@ -236,7 +236,7 @@ export function extractTableColumns(question: string): string[] {
     if (!m) continue;
     const cols = m[1]
       .split(/[，,、|；;]/)
-      .map((s) => s.replace(/[`"'“”‘’\s]/g, '').replace(/[。.]$/, ''))
+      .map((s) => s.replace(/[`"'“”‘’]/g, '').replace(/\s+/g, ' ').trim().replace(/[。.]$/, ''))
       .filter((s) => s.length >= 1 && s.length <= 24);
     if (cols.length >= 2) return cols.slice(0, 12);
   }
