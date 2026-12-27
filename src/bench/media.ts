@@ -85,8 +85,23 @@ export function curlFetch(
 }
 
 /**
+ * 按文件头识别真实图片类型（PNG/JPEG/GIF/WEBP/BMP）；内容不是图片（如过期链接返回的 XML/HTML 错误页）返回空串。
+ * 用于拦截「Content-Type 标成 image/* 或链接以 .jpg 结尾、实际却是错误页」的假图片。
+ */
+export function detectImageMime(buffer: Buffer): string {
+  if (!buffer || buffer.length < 4) return '';
+  if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer.length >= 6 && buffer.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buffer.length >= 2 && buffer.subarray(0, 2).toString('ascii') === 'BM') return 'image/bmp';
+  return '';
+}
+
+/**
  * 通用远程图片下载：Node fetch 失败/超时后自动用系统 curl 兜底，可选 Referer 绕过图床防盗链。
- * 返回图片 Buffer；两种方式都失败时返回 null。
+ * 下载结果必须通过文件头校验（真实图片），避免把过期链接返回的 XML/HTML 错误页当图片交给视觉模型。
+ * 返回图片 Buffer；两种方式都失败或内容不是图片时返回 null。
  */
 export async function fetchRemoteImage(
   url: string,
@@ -107,11 +122,16 @@ export async function fetchRemoteImage(
     if (res.ok) {
       const type = res.headers.get('content-type') || '';
       const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 0 && buf.length <= 15 * 1024 * 1024 && (/image\//i.test(type) || /\.(?:jpe?g|png|webp|gif)(?:\?|$)/i.test(url))) return buf;
+      if (
+        buf.length > 0
+        && buf.length <= 15 * 1024 * 1024
+        && (/image\//i.test(type) || /\.(?:jpe?g|png|webp|gif)(?:\?|$)/i.test(url))
+        && detectImageMime(buf)
+      ) return buf;
     }
   } catch {
     // 用 curl 兜底
   }
   const fallback = await curlFetch(url, { ua, timeoutMs, referer: opts.referer, maxBytes: 15 * 1024 * 1024 });
-  return fallback && fallback.length > 0 ? fallback : null;
+  return fallback && fallback.length > 0 && detectImageMime(fallback) ? fallback : null;
 }

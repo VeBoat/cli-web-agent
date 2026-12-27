@@ -5,6 +5,7 @@ import {
   buildContext,
   completeTitlesFromContext,
   extractTableColumns,
+  fallbackQueries,
   isCatalogDocSource,
   isTableQuestion,
   normalizeFinalAnswer,
@@ -16,6 +17,7 @@ import {
   tableEmptyColumnNames,
   tableSparseColumnNames,
 } from '../src/bench/helpers.js';
+import { detectImageMime } from '../src/bench/media.js';
 import { BenchTrace, validateTraceRow } from '../src/bench/trace.js';
 import {
   collectScholarDocs,
@@ -131,6 +133,34 @@ describe('harness-bench 协议适配', () => {
     expect(ctx).toContain(lines[0]);
     expect(ctx).toContain(lines[lines.length - 1]);
     expect(ctx).toContain('普通报道 0');
+  });
+
+  it('规划失败时的规则兜底：长英文多跳题按句拆出多个检索面，短题与中文题干仍可用', () => {
+    const longQ = 'A senior communications official appointed in early 2026 to lead a U.S. diplomatic public affairs bureau, while maintaining a White House role coordinating national security messaging, works closely with a political figure. This political figure was profiled in a 2026 article by a journalist who shared a prestigious team award for reporting on conflict economies. The award-winning coverage detailed how an insurgent group generated revenue through control of a specific natural resource extraction site. Based on this historical revenue model, what is the projected annual revenue that the group\'s de facto government expects to receive from its most recent long-term extraction contract?';
+    const qs = fallbackQueries(longQ);
+    expect(qs.length).toBeGreaterThanOrEqual(4);
+    expect(qs.length).toBeLessThanOrEqual(6);
+    expect(qs[0]).toContain('senior communications official');
+    expect(qs.some((q) => q.includes('senior communications official'))).toBe(true);
+    expect(qs.some((q) => q.includes('insurgent group generated'))).toBe(true);
+    expect(qs.some((q) => q.includes('article journalist'))).toBe(true);
+    expect(qs.some((q) => q.includes('projected annual'))).toBe(true);
+    // 每条查询都应是短查询，而不是整段 60 字截断
+    expect(qs.every((q) => q.length <= 80)).toBe(true);
+    expect(fallbackQueries('请根据材料回答：2024年某省粮食总产量是多少？').length).toBeGreaterThanOrEqual(1);
+    expect(fallbackQueries('列表题：包含 "migrate" 与 "immigrate" 的文章')).toContain('"migrate"');
+  });
+
+  it('按文件头校验图片内容，拦截过期链接返回的 XML/HTML 错误页', () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
+    expect(detectImageMime(png)).toBe('image/png');
+    expect(detectImageMime(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0]))).toBe('image/jpeg');
+    expect(detectImageMime(Buffer.from('GIF89a....'))).toBe('image/gif');
+    expect(detectImageMime(Buffer.from('RIFF0000WEBPxxxx'))).toBe('image/webp');
+    expect(detectImageMime(Buffer.from([0x42, 0x4d, 0x00, 0x00]))).toBe('image/bmp');
+    expect(detectImageMime(Buffer.from('<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code></Error>'))).toBe('');
+    expect(detectImageMime(Buffer.from('<html><body>403 Forbidden</body></html>'))).toBe('');
+    expect(detectImageMime(Buffer.alloc(0))).toBe('');
   });
 
   it('材料中有带间隔号的作品全称时，把答案里的简称补全（或纠正错写的前缀）', () => {

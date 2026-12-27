@@ -94,24 +94,84 @@ export function queryKeywords(text) {
     }
     return out;
 }
-/** 不依赖 LLM 的兜底查询（规划失败/超时也能搜）。 */
+/** 英文虚词/疑问词等低信息量词，拼兜底查询时跳过（不影响中文词）。 */
+const EN_STOP = new Set([
+    'a', 'an', 'the', 'of', 'in', 'on', 'at', 'to', 'for', 'from', 'by', 'with', 'as', 'into', 'onto', 'over', 'under',
+    'about', 'after', 'before', 'between', 'among', 'during', 'through', 'against', 'without', 'within', 'upon',
+    'and', 'or', 'but', 'nor', 'so', 'yet', 'while', 'although', 'though', 'because', 'since', 'unless', 'until',
+    'who', 'whom', 'whose', 'which', 'what', 'when', 'where', 'why', 'how', 'that', 'this', 'these', 'those', 'it',
+    'its', 'itself', 'he', 'she', 'they', 'them', 'their', 'his', 'her', 'him', 'we', 'you', 'i', 'our', 'your',
+    'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', 'do', 'does', 'did', 'done', 'has', 'have', 'had',
+    'will', 'would', 'shall', 'should', 'can', 'could', 'may', 'might', 'must', 'not', 'no', 'yes',
+    'also', 'more', 'most', 'such', 'than', 'then', 'there', 'here', 'only', 'just', 'very', 'each', 'other',
+    'another', 'some', 'any', 'all', 'both', 'either', 'neither', 'same', 'own', 'too', 'per', 'via', 'etc',
+    'according', 'based', 'using', 'used', 'include', 'including', 'includes', 'given', 'following', 'etc',
+]);
+/** 从一句里取有检索价值的实词（英文去停用词、保留年份，中文按段保留）。 */
+function sentenceTerms(sentence) {
+    const tokens = sentence.match(/[A-Za-z][A-Za-z0-9'-]*|\d{4}|[\u4e00-\u9fff]{2,}/g) ?? [];
+    const out = [];
+    for (const token of tokens) {
+        if (/^[A-Za-z]/.test(token)) {
+            const lower = token.toLowerCase().replace(/^['-]+|['-]+$/g, '');
+            if (lower.length < 3 && !/\d/.test(lower))
+                continue;
+            if (EN_STOP.has(lower))
+                continue;
+            if (!out.includes(lower))
+                out.push(lower);
+        }
+        else if (/^\d{4}$/.test(token) || token.length >= 2) {
+            if (!out.includes(token))
+                out.push(token);
+        }
+        if (out.length >= 8)
+            break;
+    }
+    return out;
+}
+/**
+ * 不依赖 LLM 的兜底查询（规划失败/超时也能搜）。
+ * 除了整句关键词，还按句拆出多个检索面（长英文多跳题每句各取一组实词），并单独精确检索引号短语，
+ * 避免规划失败时只剩「题面开头一条长句」可用。
+ */
 export function fallbackQueries(question) {
     const keywords = queryKeywords(question);
     const out = [];
+    const add = (value) => {
+        const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+        if (text.length < 2)
+            return;
+        if (out.some((item) => cleanQuery(item) === cleanQuery(text)))
+            return;
+        out.push(text);
+    };
     const joined = keywords.slice(0, 6).join(' ').trim();
-    if (joined.length >= 2)
-        out.push(joined);
+    add(joined);
     const cleaned = stripMarkdownImages(question)
         .replace(/https?:\/\/\S+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
     if (cleaned.length >= 4) {
-        const sentence = cleaned.split(/[。！？!?]\s*/).find((part) => part.trim().length >= 4) ?? cleaned;
-        const trimmed = sentence.slice(0, 60).trim();
-        if (trimmed.length >= 4 && !out.some((q) => cleanQuery(q) === cleanQuery(trimmed)))
-            out.push(trimmed);
+        // 题面里用引号强调的词/短语单独做精确检索
+        for (const m of cleaned.matchAll(/[“"「『]([^”"」』\n]{2,40})[”"」』]/g))
+            add(`"${m[1].trim()}"`);
+        // 英文句号后须跟大写字母才断句，避免把 U.S. 这类缩写拆开
+        const sentences = cleaned
+            .split(/[。！？!?]\s*|(?<=\.)\s+(?=[A-Z])/)
+            .map((part) => part.trim())
+            .filter((part) => part.length >= 6);
+        for (const sentence of sentences.slice(0, 5)) {
+            const terms = sentenceTerms(sentence);
+            if (terms.length >= 2)
+                add(terms.slice(0, 6).join(' '));
+        }
     }
-    return out.slice(0, 3);
+    if (out.length === 0) {
+        const sentence = cleaned.split(/[。！？!?]\s*/).find((part) => part.trim().length >= 4) ?? cleaned;
+        add(sentence.slice(0, 60).trim());
+    }
+    return out.slice(0, 6);
 }
 /**
  * 网络热梗/说法来源类问题的兜底查询。

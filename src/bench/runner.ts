@@ -62,7 +62,7 @@ import {
   type RankedHit,
 } from './helpers.js';
 import { BenchTrace } from './trace.js';
-import { fetchRemoteImage } from './media.js';
+import { detectImageMime, fetchRemoteImage } from './media.js';
 import { collectScholarDocs } from './scholar.js';
 import { collectDbpediaDocs } from './knowledge.js';
 import { benchDebug, installProxyFetch, resetProxyAgents, setProxyHostWhitelist } from './proxy.js';
@@ -679,11 +679,15 @@ async function prepareImageNotes(
     ? urls.map((url, index) => ({ index: index + 1, url, name: imageName(url) }))
     : localFiles.map((file, index) => {
         const name = path.basename(file);
-        let mime = 'application/octet-stream';
+        let mime = '';
         try {
-          mime = guessMime(fs.readFileSync(file), name);
+          mime = detectImageMime(fs.readFileSync(file));
         } catch {
           // ignore
+        }
+        if (!mime) {
+          ctx.log(`[bench] 本地图片 ${name} 内容不是有效图片，跳过`);
+          return { index: index + 1, url: file, name };
         }
         ctx.log(`[bench] 使用工作目录内的图片：${file}（${mime}）`);
         return { index: index + 1, url: file, name, file, mime };
@@ -697,14 +701,14 @@ async function prepareImageNotes(
         timeoutMs: 15_000,
       });
       if (!buffer) {
-        ctx.log(`[bench] 图片 ${asset.index} 下载失败`);
+        ctx.log(`[bench] 图片 ${asset.index} 下载失败（链接不可达或返回内容不是有效图片）`);
         return;
       }
       if (buffer.length > 12 * 1024 * 1024) {
         ctx.log(`[bench] 图片 ${asset.index} 大小异常（${buffer.length} 字节）`);
         return;
       }
-      const mime = guessMime(buffer, asset.name);
+      const mime = detectImageMime(buffer) || guessMime(buffer, asset.name);
       const ext = mime.includes('jpeg') ? '.jpg' : mime.includes('png') ? '.png' : mime.includes('webp') ? '.webp' : mime.includes('gif') ? '.gif' : path.extname(asset.name) || '.img';
       const file = path.join(dir, `image-${asset.index}${ext}`);
       fs.writeFileSync(file, buffer);
@@ -831,6 +835,7 @@ async function runSearchPhase(
   clock: Clock,
   log: (line: string) => void,
   maxPhaseMs?: number,
+  onProgress?: (outcomes: SearchOutcome[]) => void,
 ): Promise<SearchOutcome[]> {
   const providersRaw = env.get('BENCH_SEARCH_PROVIDERS') || env.get('SEARCH_PROVIDERS');
   const providerList = providersRaw
@@ -901,6 +906,14 @@ async function runSearchPhase(
       });
       if (!result) log(`[bench] 查询[${index + 1}] ${query} → 超时/无结果`);
       settled[index] = result;
+      // 通知调用方已有部分结果，可提前开始后续阶段（如抓取正文），不必等所有查询结束
+      if (result && result.hits.length > 0 && onProgress) {
+        try {
+          onProgress(settled.filter((item): item is SearchOutcome => item !== null));
+        } catch {
+          // 进度回调不影响检索本身
+        }
+      }
       // 连续两条查询零命中且所有引擎都是报错（限流/验证/超时）→ 引擎普遍不可用，提前收手把时间留给作答
       const statValues = result ? Object.values(result.stats) : [];
       const anyOk = statValues.some((stat) => !stat.skipped && !stat.error && stat.n > 0);
@@ -1478,13 +1491,10 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
         return [] as EvidenceDoc[];
       }));
 
-    // 3) 多引擎并行搜索
+    // 3) 多引擎并行搜索（检索过程中一旦有结果就触发提前抓取，见 startEarlyFetch）
     benchDebug(`phase: search start queries=${queries.length} elapsed=${clock.usedSec().toFixed(1)}s`);
     const firstRetrievalAvailMs = Math.max(0, clock.leftMs - generationReserveMs);
     const firstSearchCap = Math.max(4000, Math.min(longRun ? 46_000 : 14_000, Math.floor(firstRetrievalAvailMs * 0.62)));
-    const outcomes = await runSearchPhase(queries, env, clock, log, firstSearchCap);
-    benchDebug(`phase: search done elapsed=${clock.usedSec().toFixed(1)}s`);
-    const totalHits = outcomes.reduce((sum, outcome) => sum + outcome.hits.length, 0);
     const dedupe = (rows: RankedHit[]): RankedHit[] => {
       const seen = new Set<string>();
       const out: RankedHit[] = [];
@@ -1495,6 +1505,27 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       }
       return out;
     };
+    const fetchEnabled = env.get('BENCH_FETCH') !== '0';
+    const triedUrls = new Set<string>();
+    // 检索与抓取重叠：首条查询一有命中就先用头部候选开始抓正文，慢引擎/验证码/超时不再让抓取空等整轮检索结束
+    const earlyState: { promise: Promise<FetchOutcome[]> | null; count: number } = { promise: null, count: 0 };
+    const startEarlyFetch = (partial: SearchOutcome[]): void => {
+      if (earlyState.promise || !fetchEnabled) return;
+      if (clock.leftMs <= generationReserveMs + 9000) return;
+      const partialRanked = dedupe(rankHits(partial, evidenceQuestion));
+      if (partialRanked.length === 0) return;
+      const earlyLimit = tableTask ? 6 : 4;
+      const earlyCandidates = pickDiverse(partialRanked, earlyLimit, 2).filter((hit) => !triedUrls.has(hit.url));
+      if (earlyCandidates.length === 0) return;
+      for (const hit of earlyCandidates) triedUrls.add(hit.url);
+      earlyState.count = earlyCandidates.length;
+      const earlyCapMs = Math.max(2500, Math.min(longRun ? 20_000 : 9000, Math.floor(Math.max(0, clock.leftMs - generationReserveMs) * 0.4)));
+      benchDebug(`phase: early-fetch start candidates=${earlyState.count} elapsed=${clock.usedSec().toFixed(1)}s`);
+      earlyState.promise = runFetchPhase(earlyCandidates, env, clock, log, earlyCapMs);
+    };
+    const outcomes = await runSearchPhase(queries, env, clock, log, firstSearchCap, (partial) => startEarlyFetch(partial));
+    benchDebug(`phase: search done elapsed=${clock.usedSec().toFixed(1)}s`);
+    const totalHits = outcomes.reduce((sum, outcome) => sum + outcome.hits.length, 0);
     let ranked = dedupe(rankHits(outcomes, evidenceQuestion));
     const topPreview = ranked.slice(0, 8).map((hit, index) => `${index + 1}. ${(hit.title || '').slice(0, 60)} | ${hit.url}`).join('\n');
     trace.add('user', `首轮召回 ${totalHits} 条，去重排序后 ${ranked.length} 条${topPreview ? `：\n${topPreview}` : ''}`);
@@ -1525,18 +1556,35 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       }
       return added;
     };
-    const fetchEnabled = env.get('BENCH_FETCH') !== '0';
-    const triedUrls = new Set<string>();
+    // 回收与检索并发的提前抓取结果（无提前抓取时为空）
+    let earlyFetchedDocs = 0;
+    const earlyPromise = earlyState.promise;
+    if (earlyPromise) {
+      const earlyResults = await earlyPromise;
+      earlyFetchedDocs = earlyResults.filter((item) => item.doc).length;
+      addFetchedDocs(earlyResults, tableTask ? 18 : (longRun ? 14 : 10));
+      benchDebug(`phase: early-fetch done elapsed=${clock.usedSec().toFixed(1)}s`);
+      if (earlyState.count > 0) {
+        debugInfo.earlyFetch = { candidates: earlyState.count, fetched: earlyFetchedDocs };
+        log(`[bench] 提前抓取 ${earlyState.count} 条候选 → 正文 ${earlyFetchedDocs} 条（与检索并行，已用 ${clock.usedSec().toFixed(1)}s）`);
+      }
+    }
     if (ranked.length > 0 && fetchEnabled && clock.leftMs > generationReserveMs + 2500) {
-      const candidates = pickDiverse(ranked, tableTask ? (longRun ? 16 : 10) : (longRun ? 12 : 8), 2);
+      const fetchLimit = tableTask ? (longRun ? 16 : 10) : (longRun ? 12 : 8);
+      const candidates = pickDiverse(ranked, fetchLimit + earlyState.count, 2)
+        .filter((hit) => !triedUrls.has(hit.url))
+        .slice(0, fetchLimit);
       for (const hit of candidates) triedUrls.add(hit.url);
-      benchDebug(`phase: fetch start candidates=${candidates.length} elapsed=${clock.usedSec().toFixed(1)}s`);
-      const fetchCap = Math.max(2500, Math.min(longRun ? 38_000 : 12_000, Math.floor(Math.max(0, clock.leftMs - generationReserveMs) * 0.75)));
-      const fetched = await runFetchPhase(candidates, env, clock, log, fetchCap);
-      benchDebug(`phase: fetch done elapsed=${clock.usedSec().toFixed(1)}s`);
+      let fetched: FetchOutcome[] = [];
+      if (candidates.length > 0) {
+        benchDebug(`phase: fetch start candidates=${candidates.length} elapsed=${clock.usedSec().toFixed(1)}s`);
+        const fetchCap = Math.max(2500, Math.min(longRun ? 38_000 : 12_000, Math.floor(Math.max(0, clock.leftMs - generationReserveMs) * 0.75)));
+        fetched = await runFetchPhase(candidates, env, clock, log, fetchCap);
+        benchDebug(`phase: fetch done elapsed=${clock.usedSec().toFixed(1)}s`);
+      }
       addFetchedDocs(fetched, tableTask ? 18 : (longRun ? 14 : 10));
       addSnippetDocs(ranked, tableTask ? 20 : (longRun ? 16 : 12));
-      log(`[bench] 证据入池 ${docs.length} 条（正文 ${fetched.filter((item) => item.doc).length} 条，已用 ${clock.usedSec().toFixed(1)}s）`);
+      log(`[bench] 证据入池 ${docs.length} 条（正文 ${earlyFetchedDocs + fetched.filter((item) => item.doc).length} 条，已用 ${clock.usedSec().toFixed(1)}s）`);
     } else {
       addSnippetDocs(ranked, longRun ? 16 : 12);
     }
