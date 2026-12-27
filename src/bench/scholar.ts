@@ -302,7 +302,7 @@ export async function openAlexJournalDocs(question: string, opts: ScholarOptions
     docs.push({
       url: `https://openalex.org/sources/${source.id}`,
       title: `${source.name} ${range.from}-${range.to} 文章目录（OpenAlex）`,
-      text: `${header}${lines.map((line) => line.label).join('\n')}`.slice(0, 16_000),
+      text: `${header}${lines.map((line) => line.label).join('\n')}`.slice(0, 24_000),
       source: 'openalex-journal',
     });
   }
@@ -469,7 +469,7 @@ export async function crossrefJournalDocs(question: string, opts: ScholarOptions
     return {
       url: `https://api.crossref.org/journals/${encodeURIComponent(source.issn)}/works`,
       title: `${source.name} ${range.from}-${range.to} 文章目录（Crossref）`,
-      text: `${header}${lines.map((line) => line.label).join('\n')}`.slice(0, 16_000),
+      text: `${header}${lines.map((line) => line.label).join('\n')}`.slice(0, 24_000),
       source: 'crossref-journal',
     };
   });

@@ -615,6 +615,8 @@ export interface PassageOptions {
   maxChars: number;
   terms?: MatchTerm[];
   question?: string;
+  /** 逐行独立的记录列表（如期刊文章目录）：按原顺序整行保留，不拆行也不做相邻行扩展。 */
+  flatRecords?: boolean;
 }
 
 /**
@@ -626,6 +628,19 @@ export function selectPassages(text: string, opts: PassageOptions): string {
   const maxChars = Math.max(200, Math.floor(opts.maxChars));
   if (!source) return '';
   if (source.length <= maxChars) return source;
+
+  // 记录列表（每行一条独立记录、来源侧已按题面筛过）按原顺序整行取，避免按词打分把后段记录挤掉
+  if (opts.flatRecords) {
+    const lines = source.split(/\n+/).map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const kept: string[] = [];
+    let used = 0;
+    for (const line of lines) {
+      if (used + line.length + 1 > maxChars) break;
+      kept.push(line);
+      used += line.length + 1;
+    }
+    return kept.length > 0 ? kept.join('\n') : source.slice(0, maxChars);
+  }
 
   const terms = opts.terms ?? matchTerms(opts.question ?? '');
   const units: Array<{ index: number; text: string }> = [];
@@ -708,6 +723,8 @@ export interface ContextOptions {
   totalChars?: number;
   perDocChars?: number;
   extraQueries?: string[];
+  /** 表格题：结构化目录类材料优先占用更多篇幅（约 65% 预算），普通题适度加权。 */
+  preferCatalog?: boolean;
 }
 
 /** 一手材料：检索时直接抓到的 PDF（常含网页摘要里没有的表格/细节数据，优先于普通网页）。 */
@@ -715,27 +732,34 @@ export function isPrimaryDocSource(source?: string): boolean {
   return source === 'pdf';
 }
 
+/** 结构化目录类材料：期刊文章目录等按行排列、每行一条记录的一手元数据（多为表格题的核心数据源）。 */
+export function isCatalogDocSource(source?: string): boolean {
+  return source === 'openalex-journal' || source === 'crossref-journal';
+}
+
 /** 把证据文档拼成作答用的材料块：按文档数分配篇幅，正文做段落级摘录（渐进式披露，只把相关片段交给模型）。 */
 export function buildContext(docs: EvidenceDoc[], question: string, opts: ContextOptions = {}): string {
   const totalChars = Math.max(1000, opts.totalChars ?? 42_000);
   const perDocMax = Math.max(600, opts.perDocChars ?? 6_000);
-  // 一手材料（PDF）排在前面：先拿到预算，避免被普通网页挤到后面只截到开头
+  const preferCatalog = Boolean(opts.preferCatalog);
+  // 目录类材料（期刊文章列表）排最前、一手 PDF 次之：保证目录整段进入上下文，不被普通网页挤掉
+  const docRank = (doc: EvidenceDoc): number => (isCatalogDocSource(doc.source) ? 0 : isPrimaryDocSource(doc.source) ? 1 : 2);
   const filtered = docs
     .map((doc, order) => ({ doc, order }))
     .filter(({ doc }) => (doc.text && doc.text.trim()) || (doc.snippet && doc.snippet.trim()));
-  filtered.sort((a, b) => {
-    const pa = isPrimaryDocSource(a.doc.source) ? 0 : 1;
-    const pb = isPrimaryDocSource(b.doc.source) ? 0 : 1;
-    return pa - pb || a.order - b.order;
-  });
+  filtered.sort((a, b) => docRank(a.doc) - docRank(b.doc) || a.order - b.order);
   const docsList = filtered.map((item) => item.doc);
   if (docsList.length === 0) return '';
 
   const extraTerms = opts.extraQueries ? matchTerms(opts.extraQueries.join(' ')) : [];
   const terms = mergeTerms(matchTerms(question), extraTerms);
-  const perDoc = Math.max(900, Math.min(perDocMax, Math.floor((totalChars - 600) / docsList.length)));
-  // 一手材料可占用的上限（约 45% 总预算，且至少 perDoc），避免把普通网页的证据挤空
-  const primaryCap = Math.max(perDoc, Math.floor(totalChars * 0.45));
+  const catalogCount = docsList.filter((doc) => isCatalogDocSource(doc.source)).length;
+  // 目录类材料的总预算：表格题给足（约 65%），普通题适度（约 30%），其余文档按剩余预算均分
+  const catalogTotalCap = catalogCount > 0 ? Math.floor(totalChars * (preferCatalog ? 0.65 : 0.3)) : 0;
+  const catalogPerDoc = catalogCount > 0 ? Math.max(1500, Math.floor(catalogTotalCap / catalogCount)) : 0;
+  const nonCatalogTotal = docsList.length - catalogCount;
+  let catalogUsed = 0;
+  let nonCatalogSeen = 0;
 
   const blocks: string[] = [];
   let used = 0;
@@ -747,16 +771,31 @@ export function buildContext(docs: EvidenceDoc[], question: string, opts: Contex
     const isSnippet = !text;
     const raw = text || String(doc.snippet ?? '').trim();
     const isPdf = doc.source === 'pdf';
-    // PDF 的图表/附注常在正文中后段：给这类材料优先预算，
-    // 超预算时按题面/查询词摘录命中行及相邻行，而不是简单截断开头。
-    const wanted = isPdf
-      ? Math.min(raw.length + 80, primaryCap)
-      : perDoc;
-    const budget = Math.min(Math.max(perDoc, wanted), remaining - header.length - 40);
+    const isCatalog = isCatalogDocSource(doc.source);
+    let budget: number;
+    if (isCatalog) {
+      const catalogLeft = Math.max(0, catalogTotalCap - catalogUsed);
+      // 目录按整段原文给足预算（上限 catalogPerDoc，且不挤占剩余预算的底线）
+      budget = Math.min(raw.length + 80, Math.max(600, Math.min(catalogPerDoc, catalogLeft)), remaining - header.length - 40);
+    } else {
+      nonCatalogSeen += 1;
+      // 按「当前剩余预算 ÷ 剩余非目录文档数」动态均分：目录先用掉多少，其余材料再分剩下的
+      const leftDocs = Math.max(1, nonCatalogTotal - nonCatalogSeen + 1);
+      const perDoc = Math.max(900, Math.min(perDocMax, Math.floor((remaining - 600) / leftDocs)));
+      // 一手材料可占用的上限（约剩余预算的一半，且至少 perDoc），避免把普通网页的证据挤空
+      const primaryCap = Math.max(perDoc, Math.floor(remaining * 0.5));
+      // PDF 的图表/附注常在正文中后段：给这类材料优先预算，
+      // 超预算时按题面/查询词摘录命中行及相邻行，而不是简单截断开头。
+      const wanted = isPdf ? Math.min(raw.length + 80, primaryCap) : perDoc;
+      budget = Math.min(Math.max(perDoc, wanted), remaining - header.length - 40);
+    }
     if (budget < 150) return;
     let excerpt: string;
     if (isSnippet) {
       excerpt = raw.length > budget ? `${raw.slice(0, budget)}…` : raw;
+    } else if (isCatalog) {
+      // 目录每条记录已经是独立一行，整行按序保留，不再做词面打分与相邻行拼接
+      excerpt = raw.length <= budget ? raw : selectPassages(raw, { maxChars: budget, terms, flatRecords: true });
     } else if (isPdf) {
       excerpt = raw.length <= budget
         ? raw
@@ -769,6 +808,7 @@ export function buildContext(docs: EvidenceDoc[], question: string, opts: Contex
     const block = `${header}${kind}\n${excerpt}`;
     blocks.push(block);
     used += block.length + 2;
+    if (isCatalog) catalogUsed += block.length + 2;
   });
   return blocks.join('\n\n');
 }

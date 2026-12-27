@@ -40,6 +40,7 @@ import {
   evidenceSufficient,
   extractImageUrls,
   extractTableColumns,
+  isCatalogDocSource,
   isPrimaryDocSource,
   isTableQuestion,
   fallbackQueries,
@@ -1555,8 +1556,13 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
         );
         let addedScholar = 0;
         const scholarDocCap = tableTask ? 28 : (longRun ? 22 : 16);
-        for (const doc of scholarDocs) {
-          if (docs.length >= scholarDocCap || seenDocs.has(doc.url)) continue;
+        // 目录类材料（期刊文章列表）优先入池，且不受普通材料条数上限限制
+        const orderedScholarDocs = [...scholarDocs].sort(
+          (a, b) => Number(isCatalogDocSource(b.source)) - Number(isCatalogDocSource(a.source)),
+        );
+        for (const doc of orderedScholarDocs) {
+          if (docs.length >= scholarDocCap && !isCatalogDocSource(doc.source)) continue;
+          if (seenDocs.has(doc.url)) continue;
           docs.push(doc);
           seenDocs.add(doc.url);
           addedScholar += 1;
@@ -1679,20 +1685,34 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       const weakest = picked.filter((p) => !isPrimaryDocSource(p.doc.source)).sort((a, b) => a.score - b.score)[0];
       if (weakest && weakest.score < item.score) picked = picked.filter((p) => p.idx !== weakest.idx).concat(item);
     }
+    // 结构化目录（期刊文章列表等）是目录类表格题的核心数据源：即使相关词命中少也必须留在上下文里
+    for (const item of scoredDocs) {
+      if (!isCatalogDocSource(item.doc.source)) continue;
+      if (picked.some((p) => p.idx === item.idx)) continue;
+      if (picked.length < docLimit) {
+        picked.push(item);
+        continue;
+      }
+      const weakest = picked
+        .filter((p) => !isCatalogDocSource(p.doc.source) && !isPrimaryDocSource(p.doc.source))
+        .sort((a, b) => a.score - b.score)[0]
+        ?? picked.filter((p) => !isCatalogDocSource(p.doc.source)).sort((a, b) => a.score - b.score)[0];
+      if (weakest) picked = picked.filter((p) => p.idx !== weakest.idx).concat(item);
+    }
     const contextDocs = picked
       .sort((a, b) => {
-        const pa = isPrimaryDocSource(a.doc.source) ? 0 : 1;
-        const pb = isPrimaryDocSource(b.doc.source) ? 0 : 1;
-        return pa - pb || a.idx - b.idx;
+        const rank = (doc: EvidenceDoc): number => (isCatalogDocSource(doc.source) ? 0 : isPrimaryDocSource(doc.source) ? 1 : 2);
+        return rank(a.doc) - rank(b.doc) || a.idx - b.idx;
       })
       .map((item) => item.doc);
     if (contextDocs.length > 0 && contextDocs.length < docs.length) {
       log(`[bench] 材料相关性过滤：${docs.length} → ${contextDocs.length} 条`);
     }
     const context = buildContext(contextDocs.length > 0 ? contextDocs : docs, modelQuestion, {
-      totalChars: longRun ? (tableTask ? 40_000 : 32_000) : 46_000,
+      totalChars: longRun ? (tableTask ? 46_000 : 32_000) : 46_000,
       perDocChars: tableTask ? 7000 : (longRun ? 6000 : 6500),
       extraQueries: allQueries,
+      preferCatalog: tableTask,
     });
     const allowedUrls = [...docs.map((doc) => doc.url), ...ranked.map((hit) => hit.url)];
     const tableSpec = tableTask
@@ -1708,7 +1728,7 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       // 推理模型在长材料/长输出题上可能耗尽响应预算或触发网关超时，返回空正文；
       // 用更短的材料 + 尽量简洁的指令重试，并给足时间（过短会在生成中途被掐断）。
       log('[bench] 初稿为空，缩短材料重试');
-      const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries });
+      const shortCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, 3), modelQuestion, { totalChars: 10_000, perDocChars: 3200, extraQueries: allQueries, preferCatalog: tableTask });
       const retryTimeout = Math.min(longRun ? 45_000 : 24_000, Math.max(4000, clock.leftMs - 2500));
       draft = await answerWithLlm(
         llm,
@@ -1767,9 +1787,10 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
         if (clock.leftMs > 26_000) {
           const gapAllowedUrls = [...allowedUrls, ...gapHits.map((hit) => hit.url)];
           const fillCtx = buildContext(docs, modelQuestion, {
-            totalChars: longRun ? 36_000 : 24_000,
+            totalChars: longRun ? 42_000 : 28_000,
             perDocChars: 7000,
             extraQueries: allQueries,
+            preferCatalog: tableTask,
           });
           const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}\n\n（表格中这些列目前大部分为空：${missingCols.join('、')}。请根据上述材料尽量补齐这些列；材料里确实没有来源的单元格才保留 "-"。）`;
           const fillTimeout = Math.min(longRun ? 50_000 : 26_000, Math.max(6000, clock.leftMs - 12_000));
@@ -1790,9 +1811,10 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
       if (!draft || tableAnswerNeedsRetry(draft)) {
         log(`[bench] 表格不完整（rows=${before.rows} filled=${before.filled}/${before.cells} emptyCols=${before.emptyColumns}），补表重试`);
         const fillCtx = buildContext(contextDocs.length > 0 ? contextDocs : docs, modelQuestion, {
-          totalChars: longRun ? 36_000 : 24_000,
+          totalChars: longRun ? 42_000 : 28_000,
           perDocChars: 7000,
           extraQueries: allQueries,
+          preferCatalog: tableTask,
         });
         const fillPrompt = `${fillCtx || context}${tableSpec || '\n\n（本题要求输出一整张 Markdown 表格。）'}`;
         const fillTimeout = Math.min(longRun ? 60_000 : 30_000, Math.max(8000, clock.leftMs - 12_000));
@@ -1814,9 +1836,10 @@ export async function runBench(argv: string[], opts: BenchRunOptions = {}): Prom
     if (draft && clock.leftSec() > (tableTask ? 26 : (longRun ? 17 : 12))) {
       const refineTimeoutMs = Math.min(longRun ? 40_000 : 28_000, Math.max(4000, clock.leftMs - 8000));
       const refineCtx = buildContext((contextDocs.length > 0 ? contextDocs : docs).slice(0, longRun ? 7 : 6), modelQuestion, {
-        totalChars: longRun ? (tableTask ? 36_000 : 28_000) : 22_000,
+        totalChars: longRun ? (tableTask ? 40_000 : 28_000) : 22_000,
         perDocChars: tableTask ? 6500 : (longRun ? 5500 : 4500),
         extraQueries: allQueries,
+        preferCatalog: tableTask,
       });
       const better = await refineWithLlm(llm, modelQuestion, refineCtx || context.slice(0, 22_000), draft, refineTimeoutMs);
       if (better && better.length >= 2 && !/^(无需修改|草稿(已经)?正确|没有需要修改|不需要修改|保持不变|无需改动)[。.]?$/.test(better)) {

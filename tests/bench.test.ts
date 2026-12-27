@@ -5,6 +5,7 @@ import {
   buildContext,
   completeTitlesFromContext,
   extractTableColumns,
+  isCatalogDocSource,
   isTableQuestion,
   normalizeFinalAnswer,
   originQueries,
@@ -96,6 +97,39 @@ describe('harness-bench 协议适配', () => {
       totalChars: 32000, perDocChars: 6000, extraQueries: ['interim report long-term debt'],
     });
     expect(ctx).toContain('Long-term debt 7,841 3,210');
+  });
+
+  it('记录列表按整行顺序保留，不被词面打分和后段截断吃掉', () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `[Journal of Tests] January 202${i % 5} | 第 ${i + 1} 篇关于移民的研究 | 作者 ${i + 1} | 卷 1 期 2 | 页 1-10`);
+    const text = `Journal of Tests 2020-2024 文章列表\n${lines.join('\n')}`;
+    const out = selectPassages(text, { maxChars: 1200, question: '整理期刊文章表格', flatRecords: true });
+    expect(out).toContain('Journal of Tests 2020-2024 文章列表');
+    expect(out).toContain('第 1 篇');
+    expect(out).toContain('第 3 篇');
+    const kept = out.split('\n');
+    expect(kept[1]).toBe(lines[0]);
+    expect(kept[2]).toBe(lines[1]);
+  });
+
+  it('表格题给结构化目录材料优先占位：排在材料 1 且长目录不被普通网页挤掉', () => {
+    const lines = Array.from({ length: 45 }, (_, i) => `[Journal of Tests] January 202${i % 5} | Article ${i + 1} on migration and integration | Author ${i + 1} | 卷 1 期 2 | 页 ${i + 1}-${i + 10} | DOI 10.1/${i}`);
+    const catalog = {
+      url: 'https://openalex.org/sources/S1',
+      title: 'Journal of Tests 2020-2024 文章目录（OpenAlex）',
+      text: `Journal of Tests 2020-2024 文章列表\n${lines.join('\n')}`,
+      source: 'openalex-journal',
+    };
+    const web = Array.from({ length: 10 }, (_, i) => ({
+      url: `https://news.example.com/${i}`, title: `普通报道 ${i}`, text: '普通网页正文，和题目关系不大。'.repeat(300), source: 'direct',
+    }));
+    const ctx = buildContext([...web, catalog], '整理期刊 2020-2024 年文章表格', { totalChars: 46_000, perDocChars: 7000, preferCatalog: true });
+    expect(isCatalogDocSource('openalex-journal')).toBe(true);
+    expect(isCatalogDocSource('crossref-journal')).toBe(true);
+    expect(isCatalogDocSource('direct')).toBe(false);
+    expect(ctx.startsWith('【材料 1】Journal of Tests 2020-2024 文章目录')).toBe(true);
+    expect(ctx).toContain(lines[0]);
+    expect(ctx).toContain(lines[lines.length - 1]);
+    expect(ctx).toContain('普通报道 0');
   });
 
   it('材料中有带间隔号的作品全称时，把答案里的简称补全（或纠正错写的前缀）', () => {
