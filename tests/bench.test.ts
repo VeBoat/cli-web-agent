@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { parseBenchArgs } from '../src/bench/runner.js';
 import {
@@ -18,6 +18,7 @@ import {
 } from '../src/bench/helpers.js';
 import { BenchTrace, validateTraceRow } from '../src/bench/trace.js';
 import {
+  collectScholarDocs,
   crossrefMonthYear,
   extractJournalNames,
   extractQuotedTerms,
@@ -210,6 +211,75 @@ describe('学术文献检索（OpenAlex 通用能力）', () => {
     expect(monthYearLabel('', 2021)).toBe('2021');
     expect(crossrefMonthYear({ published: { 'date-parts': [[2024, 6, 1]] } })).toEqual({ label: 'June 2024', year: 2024 });
     expect(crossrefMonthYear({ issued: { 'date-parts': [[2020]] } })).toEqual({ label: '2020', year: 2020 });
+  });
+
+  it('OpenAlex 超时/缺刊时仅对缺失期刊用 Crossref 补齐目录', async () => {
+    const question = 'Please list articles in Journal of Alpha and Journal of Beta from 2020 to 2022 with titles including "migration". Output one Markdown table.';
+    expect(extractJournalNames(question)).toEqual(['Journal of Alpha', 'Journal of Beta']);
+    const json = (data: unknown, status = 200): Response =>
+      new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+    const crossrefUrls: string[] = [];
+    const mockFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith('https://api.openalex.org/sources')) {
+        if (url.includes('Alpha')) {
+          return json({ results: [{ id: 'https://openalex.org/S1', display_name: 'Journal of Alpha', issn_l: '1111-2222' }] });
+        }
+        return json({ error: 'rate limited' }, 429);
+      }
+      if (url.startsWith('https://api.openalex.org/works')) {
+        return json({
+          meta: { count: 1 },
+          results: [{
+            id: 'https://openalex.org/W1',
+            doi: 'https://doi.org/10.1/alpha',
+            title: 'Migration and Integration in Alpha',
+            publication_date: '2021-03-01',
+            publication_year: 2021,
+            authorships: [{ author: { display_name: 'Alice Smith' } }],
+            biblio: { volume: '10', issue: '2', first_page: '1', last_page: '20' },
+          }],
+        });
+      }
+      if (url.startsWith('https://api.crossref.org')) {
+        crossrefUrls.push(url);
+        if (url.includes('/journals?')) {
+          return json({ message: { items: [{ title: 'Journal of Beta', ISSN: ['3333-4444'] }] } });
+        }
+        if (url.includes('/journals/3333-4444/works')) {
+          return json({
+            message: {
+              'total-results': 1,
+              items: [{
+                title: ['Migration and Integration in Beta'],
+                author: [{ given: 'Bob', family: 'Jones' }],
+                volume: '5',
+                issue: '1',
+                page: '11-30',
+                published: { 'date-parts': [[2020, 6]] },
+                DOI: '10.1/beta',
+              }],
+            },
+          });
+        }
+        return json({ message: { items: [] } });
+      }
+      return json({}, 404);
+    });
+    vi.stubGlobal('fetch', mockFetch);
+    try {
+      const docs = await collectScholarDocs(question, [question], { deadline: Date.now() + 8000, log: () => {} });
+      expect(docs.map((doc) => doc.source)).toEqual(['openalex-journal', 'crossref-journal']);
+      expect(docs[0].title).toContain('Journal of Alpha');
+      expect(docs[0].text).toContain('Migration and Integration in Alpha');
+      expect(docs[1].title).toContain('Journal of Beta');
+      expect(docs[1].text).toContain('Migration and Integration in Beta');
+      // 已由 OpenAlex 覆盖的期刊不再重复请求 Crossref
+      expect(crossrefUrls.length).toBeGreaterThan(0);
+      expect(crossrefUrls.some((url) => url.includes('Alpha'))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

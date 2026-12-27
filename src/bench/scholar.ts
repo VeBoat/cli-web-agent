@@ -400,14 +400,19 @@ async function findCrossrefJournal(journal: string, opts: ScholarOptions): Promi
 }
 
 /** 期刊文章目录（Crossref 版）：按 ISSN + 出版日期区间分页拉取文章元数据。 */
-export async function crossrefJournalDocs(question: string, opts: ScholarOptions = {}): Promise<EvidenceDoc[]> {
-  const journals = extractJournalNames(question);
+export async function crossrefJournalDocs(
+  question: string,
+  opts: ScholarOptions = {},
+  onlyJournals?: string[],
+): Promise<EvidenceDoc[]> {
+  const extracted = extractJournalNames(question);
+  const journals = (onlyJournals && onlyJournals.length > 0 ? onlyJournals : extracted).slice(0, 4);
   const range = extractYearRange(question);
   if (journals.length === 0 || !range) return [];
   const terms = extractQuotedTerms(question);
   const docs: EvidenceDoc[] = [];
   // 各期刊并行拉取：单刊需要「查 ISSN + 分页」多次请求，串行在 12s 预算内只能跑完一两刊
-  const tasks = journals.slice(0, 4).map(async (journal): Promise<EvidenceDoc | null> => {
+  const tasks = journals.map(async (journal): Promise<EvidenceDoc | null> => {
     if (remainingMs(opts) < 2500) return null;
     const source = await findCrossrefJournal(journal, opts);
     if (!source) {
@@ -527,13 +532,20 @@ export async function crossrefWorkDocs(queries: string[], opts: ScholarOptions =
   return docs;
 }
 
+/** 目录文档标题是否已覆盖某本期刊（OpenAlex/Crossref 目录标题都以期刊名开头）。 */
+function journalCovered(title: string | undefined, journal: string): boolean {
+  const t = normalizeName(title ?? '');
+  const j = normalizeName(journal);
+  return Boolean(t && j && t.includes(j));
+}
+
 /** 是否为学术文献类题面（触发文献补充检索）。 */
 export function isAcademicQuestion(question: string): boolean {
   return /\b(?:paper|journal|article|study|published|publication|doi|citation|authors?|preprint|proceedings|thesis)\b|论文|期刊|文献|学报|doi/i.test(String(question ?? ''));
 }
 
 /**
- * 统一入口：表格题里出现「期刊名 + 年份区间」时拉期刊目录（Crossref 优先，OpenAlex 兜底）；
+ * 统一入口：表格题里出现「期刊名 + 年份区间」时拉期刊目录（OpenAlex 优先，缺刊/超时用 Crossref 补齐）；
  * 学术题时按查询词检索作品（Crossref 优先，结果不足再补 OpenAlex）。
  * 返回 [] 表示没有可用补充（接口失败/不适用）。
  */
@@ -544,11 +556,21 @@ export async function collectScholarDocs(
 ): Promise<EvidenceDoc[]> {
   const docs: EvidenceDoc[] = [];
   let journalListed = false;
-  if (extractJournalNames(question).length > 0 && extractYearRange(question)) {
-    // OpenAlex 单页更快但匿名额度共享（易 429）；失败/为空时退回 Crossref 的 DOI 注册元数据
-    const journalDocs = await openAlexJournalDocs(question, opts);
-    if (journalDocs.length > 0) docs.push(...journalDocs);
-    else if (remainingMs(opts) > 2500) docs.push(...await crossrefJournalDocs(question, opts));
+  const journals = extractJournalNames(question);
+  const range = extractYearRange(question);
+  if (journals.length > 0 && range) {
+    // OpenAlex 单页更快但匿名额度共享（易 429/超时）；给它大部分预算，同时给 Crossref 兜底预留时间，
+    // 这样某本期刊超时/缺刊时仍能换源补齐目录，而不是拿到部分目录就停。
+    const totalLeft = remainingMs(opts);
+    const reserve = totalLeft > 6000 ? Math.min(6000, Math.floor(totalLeft * 0.4)) : 0;
+    const openOpts = reserve > 0 && opts.deadline ? { ...opts, deadline: opts.deadline - reserve } : opts;
+    const openDocs = await openAlexJournalDocs(question, openOpts);
+    docs.push(...openDocs);
+    const missing = journals.filter((name) => !openDocs.some((doc) => journalCovered(doc.title, name))).slice(0, 4);
+    if (missing.length > 0 && remainingMs(opts) > 1500) {
+      opts.log?.(`[bench] OpenAlex 目录未覆盖：${missing.join('、')}，改用 Crossref 补齐`);
+      docs.push(...(await crossrefJournalDocs(question, opts, missing)));
+    }
     journalListed = docs.length > 0;
   }
   // 已拿到期刊目录时不再做零散论文检索：表格题要的是完整目录，零散作品只会挤占上下文
